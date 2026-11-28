@@ -1,17 +1,14 @@
-import math
 import os
 import errno
 import traceback
 import re
 import shutil
 import os.path as osp
-from typing import List, Union, Optional, Any
+from typing import List, Union, Optional
 import hashlib
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass
 import tempfile
-import uuid
 from urllib.request import Request, urlopen
-import ssl
 
 import requests
 from tqdm import tqdm
@@ -53,35 +50,20 @@ def sizeof_fmt(size, suffix='B'):
     return f'{size:3.1f} Y{suffix}'
 
 
-def download_file_from_google_drive(file_id, save_path):
-    """Download files from google drive.
-
-    Ref:
-    https://stackoverflow.com/questions/25010369/wget-curl-large-file-from-google-drive  # noqa E501
-
-    Args:
-        file_id (str): File id.
-        save_path (str): Save path.
-    """
-
-    session = requests.Session()
-    URL = 'https://docs.google.com/uc?export=download'
-    params = {'id': file_id, 'confirm': 't'}    # https://stackoverflow.com/a/73893665/17671327
-
-    response = session.get(URL, params=params, stream=True)
-    token = get_confirm_token(response)
-    if token:
+def download_file_from_google_drive(file_id, save_path, sha256=None):
+    url = 'https://docs.google.com/uc?export=download'
+    params = {'id': file_id, 'confirm': 't'}
+    with requests.Session() as session:
+        with session.get(url, params=params, stream=True, timeout=30) as response:
+            response.raise_for_status()
+            token = get_confirm_token(response)
+            if not token:
+                save_response_content(response, save_path, hash_prefix=sha256)
+                return
         params['confirm'] = token
-        response = session.get(URL, params=params, stream=True)
-
-    # get file size
-    response_file_size = session.get(URL, params=params, stream=True, headers={'Range': 'bytes=0-2'})
-    if 'Content-Range' in response_file_size.headers:
-        file_size = int(response_file_size.headers['Content-Range'].split('/')[1])
-    else:
-        file_size = None
-
-    save_response_content(response, save_path, file_size)
+        with session.get(url, params=params, stream=True, timeout=30) as response:
+            response.raise_for_status()
+            save_response_content(response, save_path, hash_prefix=sha256)
 
 
 def get_confirm_token(response):
@@ -91,25 +73,30 @@ def get_confirm_token(response):
     return None
 
 
-def save_response_content(response, destination, file_size=None, chunk_size=32768):
-    if file_size is not None:
-        pbar = tqdm(total=math.ceil(file_size / chunk_size), unit='chunk')
+def _save_download(chunks, destination, file_size, hash_prefix, progress):
+    def write(output):
+        sha256 = hashlib.sha256() if hash_prefix else None
+        with tqdm(total=file_size, disable=not progress, unit="B", unit_scale=True, unit_divisor=1024) as pbar:
+            for chunk in chunks:
+                if chunk:
+                    output.write(chunk)
+                    if sha256 is not None:
+                        sha256.update(chunk)
+                    pbar.update(len(chunk))
+        if sha256 is not None:
+            digest = sha256.hexdigest()
+            if not digest.startswith(hash_prefix.lower()):
+                raise ValueError(f'Invalid SHA-256 for {destination} (expected {hash_prefix}, got {digest})')
 
-        readable_file_size = sizeof_fmt(file_size)
-    else:
-        pbar = None
+    shared.atomic_write(osp.expanduser(destination), write)
 
-    with open(destination, 'wb') as f:
-        downloaded_size = 0
-        for chunk in response.iter_content(chunk_size):
-            downloaded_size += chunk_size
-            if pbar is not None:
-                pbar.update(1)
-                pbar.set_description(f'Download {sizeof_fmt(downloaded_size)} / {readable_file_size}')
-            if chunk:  # filter out keep-alive new chunks
-                f.write(chunk)
-        if pbar is not None:
-            pbar.close()
+
+def save_response_content(response, destination, file_size=None, chunk_size=32768, hash_prefix=None):
+    length = response.headers.get("Content-Length")
+    if file_size is None and length is not None:
+        file_size = int(length)
+    _save_download(response.iter_content(chunk_size), destination, file_size, hash_prefix, True)
+
 
 def download_url_to_file(
     url: str,
@@ -117,99 +104,24 @@ def download_url_to_file(
     hash_prefix: Optional[str] = None,
     progress: bool = True
 ) -> None:
-    r"""Download object at the given URL to a local path.
-
-    Args:
-        url (str): URL of the object to download
-        dst (str): Full path where object will be saved, e.g. ``/tmp/temporary_file``
-        hash_prefix (str, optional): If not None, the SHA256 downloaded file should start with ``hash_prefix``.
-            Default: None
-        progress (bool, optional): whether or not to display a progress bar to stderr
-            Default: True
-
-    Example:
-        >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_HUB)
-        >>> # xdoctest: +REQUIRES(POSIX)
-        >>> torch.hub.download_url_to_file(
-        ...     "https://s3.amazonaws.com/pytorch/models/resnet18-5c106cde.pth",
-        ...     "/tmp/temporary_file",
-        ... )
-
-    """
-    original_ctx = ssl._create_default_https_context
-    ssl._create_default_https_context = ssl._create_unverified_context  # https://stackoverflow.com/questions/50236117/scraping-ssl-certificate-verify-failed-error-for-http-en-wikipedia-org
-
-    file_size = None
+    """Download atomically, with optional SHA-256 prefix verification."""
     req = Request(url, headers={"User-Agent": "torch.hub"})
-    u = urlopen(req)
-    meta = u.info()
-    if hasattr(meta, "getheaders"):
-        content_length = meta.getheaders("Content-Length")
-    else:
-        content_length = meta.get_all("Content-Length")
-    if content_length is not None and len(content_length) > 0:
-        file_size = int(content_length[0])
-
-    # We deliberately save it in a temp file and move it after
-    # download is complete. This prevents a local working checkpoint
-    # being overridden by a broken download.
-    # We deliberately do not use NamedTemporaryFile to avoid restrictive
-    # file permissions being applied to the downloaded file.
-    dst = os.path.expanduser(dst)
-    for _ in range(tempfile.TMP_MAX):
-        tmp_dst = dst + "." + uuid.uuid4().hex + ".partial"
-        try:
-            f = open(tmp_dst, "w+b")
-        except FileExistsError:
-            continue
-        break
-    else:
-        raise FileExistsError(errno.EEXIST, "No usable temporary file name found")
-
-    try:
-        if hash_prefix is not None:
-            sha256 = hashlib.sha256()
-        with tqdm(
-            total=file_size,
-            disable=not progress,
-            unit="B",
-            unit_scale=True,
-            unit_divisor=1024,
-        ) as pbar:
-            while True:
-                buffer = u.read(READ_DATA_CHUNK)
-                if len(buffer) == 0:
-                    break
-                f.write(buffer)  # type: ignore[possibly-undefined]
-                if hash_prefix is not None:
-                    sha256.update(buffer)  # type: ignore[possibly-undefined]
-                pbar.update(len(buffer))
-
-        f.close()
-        ssl._create_default_https_context = original_ctx
-        if hash_prefix is not None:
-            digest = sha256.hexdigest()  # type: ignore[possibly-undefined]
-            if digest[: len(hash_prefix)] != hash_prefix:
-                raise RuntimeError(
-                    f'invalid hash value (expected "{hash_prefix}", got "{digest}")'
-                )
-        shutil.move(f.name, dst)
-    finally:
-        f.close()
-        if os.path.exists(f.name):
-            os.remove(f.name)
+    with urlopen(req, timeout=30) as response:
+        length = response.headers.get("Content-Length")
+        _save_download(iter(lambda: response.read(READ_DATA_CHUNK), b""), dst,
+                       int(length) if length is not None else None, hash_prefix, progress)
 
 
-def check_local_file(local_file: str, sha256_precal: str = None, cache_hash: bool = False):
+def check_local_file(local_file: str, sha256_precal: str = None, cache_hash: bool = False, force_hash: bool = False):
 
-    file_exists = osp.exists(local_file)
+    file_exists = osp.isfile(local_file)
     valid_hash, sha256_calculated = True, sha256_precal
 
-    if file_exists and sha256_precal is not None and shared.check_local_file_hash:
+    if file_exists and sha256_precal is not None and (force_hash or shared.check_local_file_hash):
         sha256_precal = sha256_precal.lower()
-        if shared.cache_data is None:
+        if cache_hash and shared.cache_data is None:
             shared.load_cache()
-        if cache_hash and shared.cache_data and local_file in shared.cache_data and shared.cache_data[local_file].lower() == sha256_precal:
+        if not force_hash and cache_hash and shared.cache_data and shared.cache_data.get(local_file, '').lower() == sha256_precal:
             pass
         else:
             sha256_calculated = calculate_sha256(local_file).lower()
@@ -254,47 +166,42 @@ def try_download_files(url: str,
                         concatenate_url_filename: int = 0,
                         cache_hash: bool = False,
                         download_method: str = '',
-                        gdrive_file_id: str = None):
-    
+                        gdrive_file_id: str = None,
+                        force_hash: bool = False):
+
     all_successful = True
     
     for file, savep, sha256_precal in zip(files, save_files, sha256_pre_calculated):
-        save_dir = osp.dirname(savep)
-        if not osp.exists(save_dir):
-            os.makedirs(save_dir)
+        if concatenate_url_filename == 1:
+            download_url = url + file
+        elif concatenate_url_filename == 2:
+            download_url = url + osp.basename(file)
+        else:
+            download_url = url
 
-        file_exists, valid_hash, sha256_calculated = check_local_file(savep, sha256_precal, cache_hash=cache_hash)
-        if file_exists:
-            if valid_hash:
-                continue
-            else:
-                LOGGER.warning(f'Mismatch between local file {savep} and pre-calculated hash: "{sha256_calculated}" <-> "{sha256_precal.lower()}", it will be redownloaded...')
-        
         try:
-            if concatenate_url_filename == 1:
-                download_url = url + file
-            elif concatenate_url_filename == 2:
-                download_url = url + osp.basename(file)
-            else:
-                download_url = url
+            if sha256_precal is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", sha256_precal):
+                raise ValueError(f'Invalid expected SHA-256 for {savep}')
+            os.makedirs(osp.dirname(savep) or ".", exist_ok=True)
+            file_exists, valid_hash, calculated = check_local_file(
+                savep, sha256_precal, cache_hash=cache_hash, force_hash=force_hash,
+            )
+            if file_exists and valid_hash:
+                continue
+            if file_exists:
+                LOGGER.warning(f'SHA-256 mismatch for {savep} ({calculated}), downloading again.')
 
+            LOGGER.info(f'downloading {savep} from {download_url} ...')
             if gdrive_file_id is not None:
-                download_file_from_google_drive(gdrive_file_id, savep)
+                download_file_from_google_drive(gdrive_file_id, savep, sha256_precal)
             else:
-                LOGGER.info(f'downloading {savep} from {download_url} ...')
-                download_url_to_file(download_url, savep)
-            file_exists, valid_hash, sha256_calculated = check_local_file(savep, sha256_precal, cache_hash=cache_hash)
-            if not file_exists:
-                raise Exception(f'Some how the downloaded {savep} doesnt exists.')
-            elif not valid_hash:
-                raise Exception(f'Mismatch between newly downloaded {savep} and pre-calculated hash: "{sha256_calculated}" <-> "{sha256_precal.lower()}"')
+                download_url_to_file(download_url, savep, hash_prefix=sha256_precal)
 
-        except:
-            err_msg = traceback.format_exc()
+        except Exception:
             all_successful = False
-            LOGGER.error(err_msg)
+            LOGGER.error(traceback.format_exc())
             LOGGER.error(f'Failed downloading {file} from {download_url}, please manually save it to {savep}')
-    
+
     return all_successful
 
 
@@ -348,46 +255,50 @@ def download_and_check_files(url: str,
     if archived_files is None:
         return try_download_files(url, files, save_files, sha256_pre_calculated, concatenate_url_filename, cache_hash=True, download_method=download_method, gdrive_file_id=gdrive_file_id)
 
-    # handle archived
     if _all_valid(save_files, sha256_pre_calculated):
-        return [], None
-    
+        return True
+
     if isinstance(archived_files, str):
         archived_files = [archived_files]
 
-    # download archive files
-    tmp_downloaded_archives = [osp.join(shared.cache_dir, archive_name) for archive_name in archived_files]
-    _, _, archive_sha256_pre_calculated = _wrap_up_checkinputs(archived_files, tmp_downloaded_archives, archive_sha256_pre_calculated)
-    archive_downloaded = try_download_files(url, archived_files, tmp_downloaded_archives, archive_sha256_pre_calculated, concatenate_url_filename, cache_hash=False, download_method=download_method, gdrive_file_id=gdrive_file_id)
-    if not archive_downloaded:
+    archives = [osp.join(shared.cache_dir, name) for name in archived_files]
+    _, _, archive_hashes = _wrap_up_checkinputs(archived_files, archives, archive_sha256_pre_calculated)
+    if not try_download_files(url, archived_files, archives, archive_hashes, concatenate_url_filename,
+                              download_method=download_method, gdrive_file_id=gdrive_file_id, force_hash=True):
         return False
-    
-    # extract archived
-    archivep = tmp_downloaded_archives[0] # todo: support multi-volume
-    extract_dir = osp.join(shared.cache_dir, 'tmp_extract')
-    os.makedirs(extract_dir, exist_ok=True)
-    LOGGER.info(f'Extracting {archivep} ...')
-    shutil.unpack_archive(archivep, extract_dir)
 
-    all_valid = True
-    for file, savep, sha256_precal in zip(files, save_files, sha256_pre_calculated):
-        unarchived = osp.join(extract_dir, file)
-        save_dir = osp.dirname(savep)
-        if not osp.exists(save_dir):
-            os.makedirs(save_dir)
-        shutil.move(unarchived, savep)
-        file_exists, valid_hash, sha256_calculated = check_local_file(savep, sha256_precal, cache_hash=True)
-        if not file_exists:
-            LOGGER.error(f'The unarchived file {savep} doesnt exists.')
-            all_valid = False
-        elif not valid_hash:
-            LOGGER.error(f'Mismatch between the unarchived {savep} and pre-calculated hash: "{sha256_calculated}" <-> "{sha256_precal.lower()}"')
-            all_valid = False
+    archive = archives[0]  # Only single-volume archives are supported.
+    try:
+        with tempfile.TemporaryDirectory(dir=shared.cache_dir, prefix='extract-') as extract_dir:
+            LOGGER.info(f'Extracting {archive} ...')
+            shutil.unpack_archive(archive, extract_dir)
+            members = [osp.join(extract_dir, file) for file in files]
+            extract_root = osp.realpath(extract_dir)
+            for member, expected_hash in zip(members, sha256_pre_calculated):
+                if osp.islink(member) or osp.commonpath((extract_root, osp.realpath(member))) != extract_root:
+                    raise ValueError(f'Invalid archive member path: {member}')
+                exists, matches, calculated = check_local_file(member, expected_hash, force_hash=True)
+                if not exists or not matches:
+                    raise ValueError(f'Missing or invalid archive member {member} (SHA-256 {calculated})')
 
-    if all_valid:
-        # clean archive files
-        shutil.rmtree(extract_dir)
-        for p in tmp_downloaded_archives:
-            os.remove(p)
+            for member, savep in zip(members, save_files):
+                os.makedirs(osp.dirname(savep) or ".", exist_ok=True)
+                try:
+                    os.replace(member, savep)
+                except OSError as e:
+                    if e.errno != errno.EXDEV:
+                        raise
+                    with open(member, 'rb') as source:
+                        shared.atomic_write(savep, lambda output: shutil.copyfileobj(source, output))
+    except Exception:
+        LOGGER.exception(f'Failed to install files from {archive}')
+        return False
 
-    return all_valid
+    for path in archives:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            LOGGER.warning(f'Could not remove downloaded archive {path}')
+    return True

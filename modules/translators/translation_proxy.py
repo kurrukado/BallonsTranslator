@@ -8,6 +8,7 @@ from typing import List, Dict, Optional, Any, Union, Tuple, Set
 from pydantic import BaseModel, Field
 
 from utils.logger import logger as LOGGER
+from utils.quota_tracker import GEMINI_FALLBACK_MODELS
 
 
 class TranslationMode(str, Enum):
@@ -99,7 +100,7 @@ class TranslationRequest(BaseModel):
     page_ids: List[str] = Field(default_factory=list)
     block_count: int = Field(default=0)
     attempt: int = Field(default=1)
-    model: str = Field(default="gemini-3.5-flash-lite")
+    model: str = Field(default=GEMINI_FALLBACK_MODELS[0])
 
 
 class TranslationResult(BaseModel):
@@ -283,11 +284,7 @@ class TranslationProxy:
     - Mode 2: Direct Single-Line Passthrough.
     """
 
-    FALLBACK_MODELS = [
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-    ]
+    FALLBACK_MODELS = list(GEMINI_FALLBACK_MODELS)
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -302,11 +299,12 @@ class TranslationProxy:
 
     def start_session(self, page_indices: List[int], page_names: Optional[Dict[int, str]] = None, timeout_seconds: float = 60.0):
         with self._lock:
-            self._session_pages = list(page_indices)
+            self._page_states = dict.fromkeys(page_indices, PageState.PENDING_OCR_INPAINT)
+            self._session_pages = list(self._page_states)
             self._page_blocks.clear()
-            self._page_states = {p: PageState.PENDING_OCR_INPAINT for p in page_indices}
-            self._page_names = page_names or {p: f"page_{p:03d}" for p in page_indices}
-            self._session_start_time = time.time()
+            self._page_names = dict(page_names) if page_names else {p: f"page_{p:03d}" for p in self._session_pages}
+            self._session_start_time = time.monotonic()
+            self.context_engine.clear()
             self._timeout_seconds = max(0.05, timeout_seconds)
             self._is_cancelled = False
             LOGGER.info(f"🌐 [TranslationProxy] Initialized session for {len(page_indices)} pages.")
@@ -316,6 +314,7 @@ class TranslationProxy:
             self._is_cancelled = True
             self._page_blocks.clear()
             self._page_states.clear()
+            self._page_names.clear()
             self._session_pages.clear()
             LOGGER.info("🛑 [TranslationProxy] Session cancelled and cleaned up.")
 
@@ -329,11 +328,7 @@ class TranslationProxy:
         Prevents duplicate enqueuing.
         """
         with self._lock:
-            if self._is_cancelled:
-                return
-
-            if self._page_states.get(page_index) == PageState.OCR_INPAINT_DONE_WAITING:
-                LOGGER.warning(f"⚠️ [TranslationProxy] Duplicate completion ignored for page {page_index}.")
+            if self._page_states.get(page_index) != PageState.PENDING_OCR_INPAINT:
                 return
 
             if page_name:
@@ -361,6 +356,9 @@ class TranslationProxy:
 
     def mark_page_failed(self, page_index: int, error_msg: str = ""):
         with self._lock:
+            if page_index not in self._page_states:
+                return
+            self._page_blocks.pop(page_index, None)
             self._page_states[page_index] = PageState.FAILED
             LOGGER.warning(f"❌ [TranslationProxy] Page {page_index} marked as FAILED: {error_msg}")
 
@@ -376,7 +374,7 @@ class TranslationProxy:
             if all_resolved:
                 return True
 
-            if (time.time() - self._session_start_time) >= self._timeout_seconds:
+            if (time.monotonic() - self._session_start_time) >= self._timeout_seconds:
                 return any(
                     self._page_states.get(p) == PageState.OCR_INPAINT_DONE_WAITING
                     for p in self._session_pages
@@ -395,10 +393,7 @@ class TranslationProxy:
         Splits chapter pages into safe, manageable sub-batches to prevent token overflow.
         """
         with self._lock:
-            ready_pages = sorted([
-                p for p in self._session_pages
-                if p in self._page_blocks and self._page_blocks[p]
-            ]) if self._session_pages else sorted([p for p in self._page_blocks.keys() if self._page_blocks[p]])
+            ready_pages = sorted(p for p, blocks in self._page_blocks.items() if blocks)
 
             sub_batches: List[List[PageBatch]] = []
             curr_batch: List[PageBatch] = []
@@ -532,6 +527,8 @@ class TranslationProxy:
             if p_idx not in expected_page_ids:
                 return False, None, f"Unknown page_index {p_idx} in response."
 
+            if p_idx in received_page_ids:
+                return False, None, f"Duplicate page_index {p_idx} in response."
             received_page_ids[p_idx] = set()
             result_map[p_idx] = {}
 
@@ -540,6 +537,8 @@ class TranslationProxy:
                 if d_id_str not in expected_page_ids[p_idx]:
                     return False, None, f"Unknown/Hallucinated ID '{d.id}' returned for page {p_idx}."
                 
+                if d_id_str in received_page_ids[p_idx]:
+                    return False, None, f"Duplicate ID '{d.id}' returned for page {p_idx}."
                 received_page_ids[p_idx].add(d_id_str)
                 # Store original key (int or str)
                 result_map[p_idx][d.id] = {

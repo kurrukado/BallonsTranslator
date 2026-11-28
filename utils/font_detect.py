@@ -60,10 +60,10 @@ def _sha256_of_file(path: str) -> str:
         raise
 
 
-def _download_file(url: str, dst: str) -> None:
+def _download_file(url: str, dst: str, sha256: str) -> None:
     logger.info(f"Starting download from {url} to {dst}")
     try:
-        download_util.download_url_to_file(url, dst, progress=True)
+        download_util.download_url_to_file(url, dst, hash_prefix=sha256)
         logger.info(f"Model successfully downloaded to {dst}")
     except Exception as e:
         logger.error(f"Download failed: {e}")
@@ -154,30 +154,16 @@ class FontDetector:
         return cls._instance
 
     def ensure_model(self):
-        # ensure model file exists, otherwise download
         if not os.path.exists(self.model_path):
-            logger.info(f'Model file does not exist at {self.model_path}, preparing to download')
-            try:
-                # create dir
-                model_dir = os.path.dirname(self.model_path)
-                os.makedirs(model_dir, exist_ok=True)
-                logger.info(f'Downloading font detection model to {self.model_path}...')
-                _download_file(MODEL_URL, self.model_path)
-                logger.info(f'Model download completed')
-            except Exception as e:
-                logger.error(f'Failed to download model: {e}')
-                raise
-        else:
-            pass
-        # verify sha
-        try:
-            sha = _sha256_of_file(self.model_path)
-            if sha != MODEL_SHA256:
-                logger.warning('Model sha256 mismatch: %s != %s', sha, MODEL_SHA256)
-        except Exception as e:
-            logger.error(f'Failed to compute model sha256: {e}')
-            logger.exception('Exception details:')
-            raise
+            os.makedirs(os.path.dirname(self.model_path) or ".", exist_ok=True)
+            _download_file(MODEL_URL, self.model_path, MODEL_SHA256)
+            return
+
+        default_path = os.path.join(shared.PROGRAM_PATH, MODEL_REL_PATH)
+        if os.path.normcase(os.path.abspath(self.model_path)) == os.path.normcase(default_path):
+            digest = _sha256_of_file(self.model_path)
+            if digest != MODEL_SHA256:
+                raise ValueError(f"Invalid SHA-256 for font checkpoint {self.model_path} ({digest})")
 
     def load(self):
         if self.model is not None:

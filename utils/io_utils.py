@@ -7,6 +7,7 @@ import base64
 import traceback
 
 from .logger import logger as LOGGER
+from .shared import atomic_write
 import requests
 from PIL import Image
 import PIL
@@ -193,13 +194,9 @@ def imread(imgpath, read_type=cv2.IMREAD_COLOR, max_retry_limit=5, retry_interva
 
 def imwrite(img_path, img, ext='.png', quality=100, jxl_encode_effort=3):
     # cv2 writing is faster than PIL
-    suffix = Path(img_path).suffix
     ext = ext.lower()
     assert ext in IMG_EXT
-    if suffix != '':
-        img_path = img_path.replace(suffix, ext)
-    else:
-        img_path += ext
+    img_path = str(Path(img_path).with_suffix(ext))
 
     if ext != '.webp':
         quality = min(quality, 100) # for webp quality above 100 the lossless compression is used
@@ -207,7 +204,7 @@ def imwrite(img_path, img, ext='.png', quality=100, jxl_encode_effort=3):
     # Ensure directory exists
     save_dir = osp.dirname(img_path)
     if save_dir and not osp.exists(save_dir):
-        os.makedirs(save_dir)
+        os.makedirs(save_dir, exist_ok=True)
     
     encode_param = None
     if ext in {'.jpg', '.jpeg'}:
@@ -218,7 +215,8 @@ def imwrite(img_path, img, ext='.png', quality=100, jxl_encode_effort=3):
         # jxl_encode_effort: https://github.com/Isotr0py/pillow-jpegxl-plugin/issues/23
         # higher values theoretically produce smaller files at the expense of time, 3 seems to strike a balance
         lossless = quality > 99 # quality=100, lossless=False seems to result in larger file compared with lossless=True
-        Image.fromarray(img).save(img_path, quality=quality, lossless=lossless, effort=jxl_encode_effort)
+        atomic_write(img_path, lambda output: Image.fromarray(img).save(
+            output, format='JXL', quality=quality, lossless=lossless, effort=jxl_encode_effort))
         return
     else:
         if len(img.shape) == 3:
@@ -226,7 +224,10 @@ def imwrite(img_path, img, ext='.png', quality=100, jxl_encode_effort=3):
                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
             elif img.shape[-1] == 4:
                 img = cv2.cvtColor(img, cv2.COLOR_RGBA2BGRA)
-        cv2.imencode(ext, img, encode_param)[1].tofile(img_path)
+        encoded_ok, encoded = cv2.imencode(ext, img, encode_param)
+        if not encoded_ok:
+            raise OSError(f'Failed to encode image for {img_path}')
+        atomic_write(img_path, lambda output: output.write(encoded))
 
 
 def show_img_by_dict(imgdicts):

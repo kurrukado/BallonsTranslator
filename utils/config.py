@@ -1,4 +1,4 @@
-import json, os, traceback
+import json, os
 import os.path as osp
 import copy
 from typing import Callable
@@ -17,8 +17,50 @@ class RunStatus:
     FIN_ALL = 15
 
 
+# --- Auto-save hook ----------------------------------------------------------
+# The UI installs a callback here and every mutation of the user-settings
+# objects (ProgramConfig and its nested ModuleConfig/DrawPanelConfig) fires it,
+# so any add/edit/delete of a setting is persisted without wiring each handler.
+# FontFormat is deliberately excluded: it is saved separately by
+# save_text_styles() and is mutated constantly while editing text.
+_config_change_hook: Callable = None
+_config_change_suppressed = False
+
+
+def set_config_change_hook(fn: Callable):
+    global _config_change_hook
+    _config_change_hook = fn
+
+
+def _set_config_change_suppressed(flag: bool):
+    global _config_change_suppressed
+    _config_change_suppressed = flag
+
+
+def _fire_config_change_hook(instance=None):
+    if _config_change_hook is None or _config_change_suppressed:
+        return
+    # Only the live settings tree matters; transient config objects (e.g. a
+    # throwaway ProgramConfig() used to read one param) must not trigger saves.
+    live = globals().get('pcfg')
+    if live is None or not (instance is live or instance is live.module or instance is live.drawpanel):
+        return
+    try:
+        _config_change_hook()
+    except Exception:
+        pass
+
+
+class _TrackChangesMixin:
+    """Notifies the installed hook whenever an attribute is assigned."""
+
+    def __setattr__(self, key, value):
+        super().__setattr__(key, value)
+        _fire_config_change_hook(self)
+
+
 @nested_dataclass
-class ModuleConfig(Config):
+class ModuleConfig(_TrackChangesMixin, Config):
     textdetector: str = 'ctd'
     ocr: str = "paddle_ocr"
     inpainter: str = 'lama_large_512px'
@@ -59,7 +101,9 @@ class ModuleConfig(Config):
                     continue
                 if pk.startswith('__'):
                     continue
-                if isinstance(pv, dict):
+                if isinstance(pv, dict) and 'value' in pv:
+                    # Unwrap UI param wrappers ({'value': ..., 'type': ...});
+                    # plain dict params (e.g. detector label toggles) pass through.
                     pv = pv['value']
                 saving_module_params[pk] = pv
         return sd
@@ -100,7 +144,7 @@ class ModuleConfig(Config):
         
 
 @nested_dataclass
-class DrawPanelConfig(Config):
+class DrawPanelConfig(_TrackChangesMixin, Config):
     pentool_color: List = field(default_factory=lambda: [0, 0, 0])
     pentool_width: float = 30.
     pentool_shape: int = 0
@@ -112,7 +156,7 @@ class DrawPanelConfig(Config):
     recttool_dilate_ksize: int = 0
 
 @nested_dataclass
-class ProgramConfig(Config):
+class ProgramConfig(_TrackChangesMixin, Config):
 
     module: ModuleConfig = field(default_factory=lambda: ModuleConfig())
     drawpanel: DrawPanelConfig = field(default_factory=lambda: DrawPanelConfig())
@@ -252,19 +296,28 @@ def load_config(config_path: str = shared.CONFIG_PATH):
         config = ProgramConfig()
     
     global pcfg
-    pcfg.merge(config)
+    # Loading must never schedule an autosave.
+    _set_config_change_suppressed(True)
+    try:
+        pcfg.merge(config)
 
-    p = pcfg.text_styles_path
-    if not osp.exists(pcfg.text_styles_path):
-        dp = osp.join(shared.DEFAULT_TEXTSTYLE_DIR, 'default.json')
-        if p != dp and osp.exists(dp):
-            p = dp
-            LOGGER.warning(f'Text style {p} does not exist, use the default from {dp}.')
-        else:
-            with open(dp, 'w', encoding='utf8') as f:
-                f.write(json.dumps([],  ensure_ascii=False))
-            LOGGER.info(f'New text style file created at {dp}.')
-    load_textstyle_from(p)
+        p = pcfg.text_styles_path
+        if p and osp.normcase(osp.dirname(osp.abspath(p))) == osp.normcase(shared._LEGACY_TEXTSTYLE_DIR):
+            migrated_path = osp.join(shared.DEFAULT_TEXTSTYLE_DIR, osp.basename(p))
+            if osp.isfile(migrated_path):
+                p = pcfg.text_styles_path = migrated_path
+        if not p or not osp.exists(p):
+            dp = osp.join(shared.DEFAULT_TEXTSTYLE_DIR, 'default.json')
+            if p != dp and osp.exists(dp):
+                p = dp
+                LOGGER.warning(f'Text style {p} does not exist, use the default from {dp}.')
+            else:
+                shared.atomic_write(dp, lambda output: output.write(b'[]'))
+                p = dp
+                LOGGER.info(f'New text style file created at {dp}.')
+        load_textstyle_from(p)
+    finally:
+        _set_config_change_suppressed(False)
 
 
 def json_dump_program_config(obj, **kwargs):
@@ -279,36 +332,31 @@ def json_dump_program_config(obj, **kwargs):
 
 def save_config():
     global pcfg
+    # Serializing pcfg assigns to a copy (get_saving_params); suppress the change
+    # hook so writing the file never schedules another save.
+    _set_config_change_suppressed(True)
     try:
-        tmp_save_tgt = shared.CONFIG_PATH + '.tmp'
-        with open(tmp_save_tgt, 'w', encoding='utf8') as f:
-            f.write(json_dump_program_config(pcfg))
-    except Exception as e:
-        LOGGER.error(f'Failed save config to {tmp_save_tgt}: {e}')
-        LOGGER.error(traceback.format_exc())
+        payload = json_dump_program_config(pcfg).encode('utf-8')
+        shared.atomic_write(shared.CONFIG_PATH, lambda output: output.write(payload))
+        LOGGER.info('Config saved')
+        return True
+    except Exception:
+        LOGGER.exception(f'Failed to save config to {shared.CONFIG_PATH}')
         return False
-    
-    os.replace(tmp_save_tgt, shared.CONFIG_PATH)
-    LOGGER.info('Config saved')
-    return True
+    finally:
+        _set_config_change_suppressed(False)
 
 def save_text_styles(raise_exception = False):
     global pcfg, text_styles
     try:
-        style_dir = osp.dirname(pcfg.text_styles_path)
-        if not osp.exists(style_dir):
-            os.makedirs(style_dir)
-        tmp_save_tgt = pcfg.text_styles_path + '.tmp'
-        with open(tmp_save_tgt, 'w', encoding='utf8') as f:
-            f.write(json_dump_nested_obj(text_styles))
-
-    except Exception as e:
-        LOGGER.error(f'Failed save text style to {tmp_save_tgt}: {e}')
-        LOGGER.error(traceback.format_exc())
+        os.makedirs(osp.dirname(osp.abspath(pcfg.text_styles_path)), exist_ok=True)
+        payload = json_dump_nested_obj(text_styles).encode('utf-8')
+        shared.atomic_write(pcfg.text_styles_path, lambda output: output.write(payload))
+    except Exception:
+        LOGGER.exception(f'Failed to save text style to {pcfg.text_styles_path}')
         if raise_exception:
-            raise e
+            raise
         return False
 
-    os.replace(tmp_save_tgt, pcfg.text_styles_path)
     LOGGER.info('Text style saved')
     return True

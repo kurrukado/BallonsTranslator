@@ -1,4 +1,6 @@
-import os
+from collections import deque
+from concurrent.futures import Future
+from threading import Lock
 import numpy as np
 import os.path as osp
 import traceback
@@ -7,10 +9,11 @@ from qtpy.QtCore import Qt, Signal, QUrl, QThread
 from qtpy.QtGui import QImage, QPixmap
 from qtpy.QtWidgets import QDialog, QMessageBox, QFileDialog
 
+from utils import shared
 from utils.logger import logger as LOGGER
 from utils.io_utils import imread, imwrite
 from utils.message import create_error_dialog
-from utils.proj_imgtrans import ProjImgTrans
+from utils.proj_imgtrans import ProjImgTrans, project_write_lock
 from .custom_widget import ProgressMessageBox
 from .misc import pixmap2ndarray
 
@@ -36,25 +39,19 @@ class ThreadBase(QThread):
                 create_error_dialog(e, self._thread_error_msg, self._thread_exception_type)
         self.job = None
 
-import threading
-
-class ImgSaveThread(ThreadBase):
+class ImgSaveThread(QThread):
 
     img_writed = Signal(str)
-    _thread_exception_type = 'ImgSaveThread'
-    _thread_error_msg = 'Failed to save image.'
+    img_write_failed = Signal(str)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.im_save_list = []
-        self._lock = threading.Lock()
+        self.im_save_list = deque()
+        self._lock = Lock()
+        self.finished.connect(self._start_pending, Qt.ConnectionType.QueuedConnection)
 
     def saveImg(self, save_path: str, img, pagename_in_proj: str = '', save_params: dict = None, keep_alpha=False):
-        if img is None:
-            return
-        
         # Convert QImage/QPixmap to safe numpy ndarray on the GUI thread before enqueuing
-        img_array = None
         try:
             if isinstance(img, (QImage, QPixmap)):
                 img_array = pixmap2ndarray(img, keep_alpha=keep_alpha)
@@ -62,44 +59,47 @@ class ImgSaveThread(ThreadBase):
                 img_array = img.copy()
             else:
                 img_array = img
-        except Exception as e:
-            LOGGER.error(f"Failed to convert image before saving to {save_path}: {e}")
-            return
+            if img_array is None:
+                raise ValueError(f'No image to save to {save_path}')
+        except Exception:
+            self.img_write_failed.emit(pagename_in_proj)
+            raise
 
-        if img_array is None:
-            return
-
+        result = Future()
         with self._lock:
-            self.im_save_list.append((save_path, img_array, pagename_in_proj, save_params or {}))
+            self.im_save_list.append((save_path, img_array, pagename_in_proj, save_params or {}, result))
+        self._start_pending()
+        return result
 
-        if not self.isRunning():
-            self.job = self._save_img
-            self.start()
+    def _start_pending(self):
+        with self._lock:
+            if self.im_save_list and not self.isRunning():
+                self.start()
 
-    def _save_img(self):
+    def wait_for_saves(self):
+        # The GUI can wait without delivering the queued finished signal.
         while True:
-            item = None
+            self._start_pending()
+            self.wait()
             with self._lock:
-                if len(self.im_save_list) > 0:
-                    item = self.im_save_list.pop(0)
-                else:
-                    break
+                if not self.im_save_list:
+                    return
 
-            if item is not None:
-                save_path, img_array, pagename_in_proj, save_params = item
-                try:
-                    save_dir = osp.dirname(save_path)
-                    if save_dir and not osp.exists(save_dir):
-                        os.makedirs(save_dir, exist_ok=True)
-                    imwrite(save_path, img_array, **save_params)
-                    self.img_writed.emit(pagename_in_proj)
-                except Exception as e:
-                    LOGGER.error(f"Failed to write image {save_path}: {e}")
+    def run(self):
+        while True:
+            with self._lock:
+                if not self.im_save_list:
+                    return
+                save_path, img_array, pagename_in_proj, save_params, result = self.im_save_list.popleft()
 
-    def on_exec_failed(self):
-        with self._lock:
-            self.im_save_list.clear()
-
+            try:
+                imwrite(save_path, img_array, **save_params)
+            except Exception as e:
+                result.set_exception(e)
+                self.img_write_failed.emit(pagename_in_proj)
+            else:
+                result.set_result(None)
+                self.img_writed.emit(pagename_in_proj)
 
 
 
@@ -235,7 +235,6 @@ class MergeThread(ThreadBase):
         """执行合并任务 - 优化版：只读写一次JSON文件"""
         from utils import merger
         import json
-        import copy
         
         success_count = 0
         fail_count = 0
@@ -243,8 +242,9 @@ class MergeThread(ThreadBase):
         
         # 一次性读取JSON文件
         try:
-            with open(self.json_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            with open(self.json_path, 'rb') as f:
+                original = f.read()
+            data = json.loads(original)
         except Exception as e:
             LOGGER.error(f'读取JSON文件失败: {e}')
             self.merge_finished.emit(0, total)
@@ -328,11 +328,20 @@ class MergeThread(ThreadBase):
             print(f"{'='*60}\n")
         
         # 一次性写入JSON文件
-        if modified and not self.stop_requested:
+        if self.stop_requested:
+            self.merge_finished.emit(0, total)
+            return
+        if modified:
             try:
-                with open(self.json_path, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, indent=2, ensure_ascii=False)
+                payload = json.dumps(data, indent=2, ensure_ascii=False).encode('utf-8')
+                with project_write_lock:
+                    with open(self.json_path, 'rb') as f:
+                        if f.read() != original:
+                            raise RuntimeError('The project was saved during the merge. Run the merge again.')
+                    shared.atomic_write(self.json_path, lambda output: output.write(payload), keep_backup=True)
             except Exception as e:
-                LOGGER.error(f'写入JSON文件失败: {e}')
+                create_error_dialog(e, self._thread_error_msg, self._thread_exception_type)
+                self.merge_finished.emit(0, total)
+                return
         
         self.merge_finished.emit(success_count, fail_count)

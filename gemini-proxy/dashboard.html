@@ -110,9 +110,9 @@ code{background:rgba(255,255,255,0.1);padding:1px 5px;border-radius:3px;font-siz
 <div class="card">
 <h2>📋 Ballons Setup</h2>
 <div class="info-box">
-<strong>Provider:</strong> OpenAI<br>
+<strong>Provider:</strong> Gemini Proxy<br>
 <strong>Endpoint:</strong> <code>http://localhost:{{PORT}}/v1</code><br>
-<strong>Model:</strong> <code>Gemini Agent</code><br>
+<strong>Model:</strong> <code>gemini-4-hydrogen</code><br>
 <strong>API Key:</strong> set above or in Ballons
 </div>
 </div>
@@ -137,6 +137,7 @@ code{background:rgba(255,255,255,0.1);padding:1px 5px;border-radius:3px;font-siz
 <script>
 const logBox = document.getElementById('log-box');
 const reqBody = document.getElementById('req-body');
+const configHeaders = {'Content-Type':'application/json','X-Balloons-Proxy-Token':'{{DASHBOARD_TOKEN}}'};
 let firstReq = true;
 
 // SSE for real-time logs
@@ -200,10 +201,10 @@ async function poll() {
       reqBody.innerHTML = h.map(r => `<tr>
         <td>#${r.id}</td>
         <td>${new Date(r.received_at).toLocaleTimeString()}</td>
-        <td>${r.model||'-'}</td>
+        <td>${escHtml(r.model||'-')}</td>
         <td><span class="badge badge-${r.status==='ok'?'ok':r.status==='error'?'err':r.status==='processing'?'run':'wait'}">${r.status}</span></td>
         <td>${r.duration||'-'}</td>
-        <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${r.detail||''}</td>
+        <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(r.detail||'')}</td>
       </tr>`).join('');
     } else if (firstReq) {
       reqBody.innerHTML = '<tr><td colspan="6" class="empty-msg">No requests yet</td></tr>';
@@ -213,12 +214,14 @@ async function poll() {
 
 async function setKey() {
   const k = document.getElementById('apiKey').value; if (!k) return;
-  await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({api_key:k})});
+  const response = await fetch('/api/config',{method:'POST',headers:configHeaders,body:JSON.stringify({api_key:k})});
+  if (!response.ok) { addLog('ERROR','API key update failed'); return; }
   document.getElementById('apiKey').value=''; addLog('CONFIG','API Key updated');
 }
 async function setDelay() {
   const d = parseFloat(document.getElementById('delayIn').value); if(isNaN(d)) return;
-  await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({delay_seconds:d})});
+  const response = await fetch('/api/config',{method:'POST',headers:configHeaders,body:JSON.stringify({delay_seconds:d})});
+  if (!response.ok) { addLog('ERROR','Delay update failed'); return; }
   poll();
 }
 function clearHistory() { logBox.innerHTML=''; reqBody.innerHTML='<tr><td colspan="6" class="empty-msg">Cleared</td></tr>'; }

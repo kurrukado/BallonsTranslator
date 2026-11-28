@@ -1,16 +1,18 @@
 import time
-from typing import Union, List, Dict, Callable
+from queue import Queue
+from threading import Event
+from typing import Union, List, Callable
 import os.path as osp
 
 import numpy as np
-from qtpy.QtCore import QThread, Signal, QObject, QLocale, QTimer
+from qtpy.QtCore import QThread, Signal, QObject, QLocale
 from qtpy.QtWidgets import QFileDialog
 
 from .funcmaps import get_maskseg_method
 from utils.logger import logger as LOGGER
 from utils.registry import Registry
 from utils.imgproc_utils import enlarge_window, get_block_mask
-from utils.io_utils import imread, text_is_empty
+from utils.io_utils import text_is_empty
 from modules.translators import MissingTranslatorParams
 from modules.base import BaseModule, soft_empty_cache
 from modules import INPAINTERS, TRANSLATORS, TEXTDETECTORS, OCR, \
@@ -20,11 +22,11 @@ import modules
 modules.translators.SYSTEM_LANG = QLocale.system().name()
 from utils.textblock import TextBlock, sort_regions
 from utils import shared
-from utils.message import create_error_dialog, create_info_dialog
+from utils.message import create_error_dialog
 from .custom_widget import ImgtransProgressMessageBox, ParamComboBox
 from .configpanel import ConfigPanel
 from utils.proj_imgtrans import ProjImgTrans
-from utils.config import pcfg, RunStatus
+from utils.config import pcfg, RunStatus, save_config
 cfg_module = pcfg.module
 
 
@@ -32,7 +34,6 @@ class ModuleThread(QThread):
 
     finish_set_module = Signal()
     _failed_set_module_msg = 'Failed to set module.'
-    module_thread_stopped = Signal()
 
     def __init__(self, module_key: str, MODULE_REGISTER: Registry, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -41,11 +42,8 @@ class ModuleThread(QThread):
         self.module_register = MODULE_REGISTER
         self.module_key = module_key
 
-        self.pipeline_pagekey_queue = []
-        self.finished_counter = 0
-        self.num_process_pages = 0
         self.imgtrans_proj: ProjImgTrans = None
-        self.stop_requested = False
+        self.stop_event = Event()
 
     def _set_module(self, module_name: str):
         old_module = self.module
@@ -67,27 +65,17 @@ class ModuleThread(QThread):
 
         self.finish_set_module.emit()
 
-    def pipeline_finished(self):
-        if self.imgtrans_proj is None:
-            return True
-        elif self.finished_counter >= self.num_process_pages:
-            return True
-        return False
-
-    def initImgtransPipeline(self, proj: ProjImgTrans):
-        if self.isRunning():
-            self.terminate()
-        self.imgtrans_proj = proj
-        self.finished_counter = 0
-        self.pipeline_pagekey_queue.clear()
-
     def requestStop(self):
-        self.stop_requested = True
+        self.stop_event.set()
 
     def run(self):
-        if self.job is not None:
-            self.job()
-        self.job = None
+        job, self.job = self.job, None
+        try:
+            if job is not None:
+                job()
+        except Exception as e:
+            if not self.stop_event.is_set():
+                create_error_dialog(e, self.tr('Worker Failed.'), 'WorkerFailed')
 
 
 class InpaintThread(ModuleThread):
@@ -163,12 +151,13 @@ class OCRThread(ModuleThread):
 
 class TranslateThread(ModuleThread):
 
-    finish_translate_page = Signal(str)
+    finish_translate_page = Signal(str, object)
     progress_changed = Signal(int)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__('translator', TRANSLATORS, *args, **kwargs)
         self.translator: BaseTranslator = self.module
+        self.pipeline_pagekey_queue = None
 
     def _set_translator(self, translator: str):
         
@@ -204,7 +193,7 @@ class TranslateThread(ModuleThread):
         self.job = lambda : self._set_translator(translator)
         self.start()
 
-    def _extract_page_context(self, page_dict, page_key: str) -> dict:
+    def _extract_page_context(self, page_key: str) -> dict:
         context = {}
         if hasattr(self, "imgtrans_proj") and self.imgtrans_proj is not None:
             try:
@@ -213,7 +202,7 @@ class TranslateThread(ModuleThread):
                     prev_page_name = self.imgtrans_proj.idx2pagename(curr_idx - 1)
                     if prev_page_name in self.imgtrans_proj.pages:
                         prev_blks = self.imgtrans_proj.pages[prev_page_name]
-                        from modules.translators.context_engine import DialogueItem, CharacterProfile, CharacterMemory, GlossaryManager
+                        from modules.translators.context_engine import DialogueItem
                         history = []
                         for blk in prev_blks:
                             txt = blk.get_text() if hasattr(blk, "get_text") else str(blk)
@@ -234,69 +223,73 @@ class TranslateThread(ModuleThread):
                 pass
         return context
 
-    def _translate_page(self, page_dict, page_key: str, emit_finished=True):
+    def _translate_page(self, page_dict, page_key: str, stop_event: Event, page_context=None):
+        if stop_event.is_set():
+            return False
         page = page_dict[page_key]
-        page_context = self._extract_page_context(page_dict, page_key)
+        previous = [(blk.translation, blk.emotion_tag) for blk in page]
+        if page_context is None:
+            page_context = self._extract_page_context(page_key)
+        success = False
         try:
             self.translator.translate_textblk_lst(page, page_context=page_context)
+            if not stop_event.is_set():
+                if any(blk.get_text().strip() and not blk.translation.strip() for blk in page):
+                    raise ValueError(f"Incomplete translation on '{page_key}'.")
+                success = True
         except Exception as e:
-            create_error_dialog(e, self.tr('Translation Failed.'), 'TranslationFailed')
-        if emit_finished:
-            self.finish_translate_page.emit(page_key)
+            if not stop_event.is_set():
+                msg = self.tr('Translation Failed.')
+                if isinstance(e, MissingTranslatorParams):
+                    msg += '\n' + str(e) + self.tr(' is required for ' + self.translator.name)
+                create_error_dialog(e, msg, 'TranslationFailed')
+        finally:
+            if not success:
+                for blk, (translation, emotion) in zip(page, previous):
+                    blk.translation, blk.emotion_tag = translation, emotion
+        return success
 
-    def translatePage(self, page_dict, page_key: str):
-        self.job = lambda: self._translate_page(page_dict, page_key)
+    def translatePage(self, imgtrans_proj: ProjImgTrans, page_key: str):
+        self.imgtrans_proj = imgtrans_proj
+        self.stop_event = stop_event = Event()
+
+        def translate():
+            if self._translate_page(imgtrans_proj.pages, page_key, stop_event):
+                self.finish_translate_page.emit(page_key, stop_event)
+
+        self.job = translate
         self.start()
 
-    def push_pagekey_queue(self, page_key: str):
-        self.pipeline_pagekey_queue.append(page_key)
+    def requestStop(self):
+        super().requestStop()
+        queue = self.pipeline_pagekey_queue
+        if queue is not None:
+            queue.put(None)
 
     def runTranslatePipeline(self, imgtrans_proj: ProjImgTrans):
-        self.initImgtransPipeline(imgtrans_proj)
+        self.imgtrans_proj = imgtrans_proj
+        self.stop_event = Event()
+        self.pipeline_pagekey_queue = Queue()
+        self.translated_pages = set()
         self.job = self._run_translate_pipeline
         self.start()
 
-
     def _run_translate_pipeline(self):
         delay = self.translator.delay()
-
-        while not self.pipeline_finished():
-            if self.stop_requested:
-                self.module_thread_stopped.emit()
-                self.stop_requested = False
+        next_request = 0.0
+        while not self.stop_event.is_set():
+            page_key = self.pipeline_pagekey_queue.get()
+            if page_key is None or self.stop_event.wait(max(0.0, next_request - time.monotonic())):
                 break
-
-            if len(self.pipeline_pagekey_queue) == 0:
-                time.sleep(0.1)
-                continue
-            
-            page_key = self.pipeline_pagekey_queue.pop(0)
-            LOGGER.info(f"🌐 [Translate] Bắt đầu tiến trình dịch trang '{page_key}'...")
-            trans_success = True
-            try:
-                self._translate_page(self.imgtrans_proj.pages, page_key, emit_finished=False)
-                LOGGER.info(f"✓ [Translate] Hoàn tất dịch xong toàn bộ khối thoại trên trang '{page_key}'.")
-            except Exception as e:
-                trans_success = False
-                LOGGER.error(f"❌ [Translate] Lỗi dịch thuật trên trang '{page_key}': {e}")
-                msg = self.tr('Translation Failed.')
-                if isinstance(e, MissingTranslatorParams):
-                    msg = msg + '\n' + str(e) + self.tr(' is required for ' + self.translator.name)
-                create_error_dialog(e, msg, 'TranslationFailed')
-            self.finished_counter += 1
-            if trans_success:
+            if self._translate_page(self.imgtrans_proj.pages, page_key, self.stop_event):
+                self.translated_pages.add(page_key)
                 self.imgtrans_proj.update_page_progress(page_key, RunStatus.FIN_TRANSLATE)
-            self.progress_changed.emit(self.finished_counter)
-
-            if not self.pipeline_finished() and delay > 0:
-                time.sleep(delay)
+                self.progress_changed.emit(len(self.translated_pages))
+            next_request = time.monotonic() + delay
 
 
 class ImgtransThread(QThread):
 
-    pipeline_stopped = Signal()
-    pipeline_finished = Signal()
-    page_trans_finished = Signal(int)
     update_detect_progress = Signal(int)
     update_ocr_progress = Signal(int)
     update_translate_progress = Signal(int)
@@ -306,6 +299,7 @@ class ImgtransThread(QThread):
     finish_blktrans = Signal(int, list)
     unload_modules = Signal(list)
 
+    num_pages = None
     detect_counter = 0
     ocr_counter = 0
     translate_counter = 0
@@ -321,24 +315,14 @@ class ImgtransThread(QThread):
         self.textdetect_thread = textdetect_thread
         self.ocr_thread = ocr_thread
         self.translate_thread = translate_thread
-        self.translate_thread.module_thread_stopped.connect(self.on_module_thread_stopped)
         self.inpaint_thread = inpaint_thread
         self.job = None
         self.imgtrans_proj: ProjImgTrans = None
-        self.stop_requested = False
+        self.stop_event = Event()
+        self.translation_proxy = None
         self.active_job_id: str = None
-        self.pages_to_process = None  # 需要处理的页面列表（用于继续运行模式）
-        self.process_idx_to_page_idx = {}
-
-    def on_module_thread_stopped(self):
-        while True:
-            # might freeze UI
-            if self.translate_thread.isRunning() or self.inpaint_thread.isRunning() or self.ocr_thread.isRunning() or self.textdetect_thread.isRunning():
-                time.sleep(0.05)
-                continue
-            break
-
-        self.pipeline_stopped.emit()
+        self.pages_to_process = None
+        self.completed_page_indices = []
 
     @property
     def textdetector(self) -> TextDetectorBase:
@@ -359,24 +343,24 @@ class ImgtransThread(QThread):
     def runImgtransPipeline(self, imgtrans_proj: ProjImgTrans, pages_to_process=None, job_id: str = None):
         import uuid
         self.imgtrans_proj = imgtrans_proj
-        self.pages_to_process = pages_to_process  # 保存需要处理的页面列表
-        self.num_pages = len(self.imgtrans_proj.pages)
-        self.stop_requested = False
+        self.pages_to_process = pages_to_process
+        self.stop_event.clear()
         self.active_job_id = job_id or uuid.uuid4().hex
-        # 创建处理索引到实际页面索引的映射
-        self.process_idx_to_page_idx = {}
+        self.completed_page_indices = []
+        self.num_pages = None
         self.job = self._imgtrans_pipeline
         self.start()
-    
+
     def requestStop(self):
-        """请求停止当前任务"""
-        if self.isRunning():
-            self.stop_requested = True
-        # 同时停止翻译线程
-        if self.translate_thread.isRunning():
-            self.translate_thread.requestStop()
+        self.stop_event.set()
+        proxy = self.translation_proxy
+        if proxy is not None:
+            proxy.cancel_session()
+        self.translate_thread.requestStop()
 
     def runBlktransPipeline(self, blk_list: List[TextBlock], tgt_img: np.ndarray, mode: int, blk_ids: List[int], tgt_mask):
+        self.active_job_id = None
+        self.stop_event.clear()
         self.job = lambda : self._blktrans_pipeline(blk_list, tgt_img, mode, blk_ids, tgt_mask)
         self.start()
 
@@ -385,7 +369,11 @@ class ImgtransThread(QThread):
             try:
                 self.ocr_thread.module.run_ocr(tgt_img, blk_list, split_textblk=True)
             except Exception as e:
-                create_error_dialog(e, self.tr('OCR Failed.'), 'OCRFailed')
+                if not self.stop_event.is_set():
+                    create_error_dialog(e, self.tr('OCR Failed.'), 'OCRFailed')
+                return
+            if self.stop_event.is_set():
+                return
             self.finish_blktrans.emit(mode, blk_ids)
 
         if mode != 0 and mode < 3:
@@ -408,16 +396,23 @@ class ImgtransThread(QThread):
                             }
                     except Exception:
                         pass
-                    blk.translation = self.translate_thread.module.translate_single(
+                    translation = self.translate_thread.module.translate_single(
                         src_txt, cfg_module.translate_source, cfg_module.translate_target, context_hints=context_hints
                     )
+                    if self.stop_event.is_set():
+                        return
+                    blk.translation = translation
             else:
                 self.translate_thread.module.translate_textblk_lst(blk_list)
+            if self.stop_event.is_set():
+                return
             self.finish_blktrans.emit(mode, blk_ids)
         if mode > 1:
             im_h, im_w = tgt_img.shape[:2]
             progress_prod = 100. / len(blk_list) if len(blk_list) > 0 else 0
             for ii, blk in enumerate(blk_list):
+                if self.stop_event.is_set():
+                    return
                 xyxy = enlarge_window(blk.xyxy, im_w, im_h)
                 xyxy = np.array(xyxy)
                 x1, y1, x2, y2 = xyxy.astype(np.int64)
@@ -429,374 +424,260 @@ class ImgtransThread(QThread):
                     mask = self.post_process_mask(inpaint_mask_array)
                     if mask.sum() > 0:
                         inpainted = self.inpaint_thread.inpainter.inpaint(im, mask)
+                        if self.stop_event.is_set():
+                            return
                         blk.region_inpaint_dict = {'img': im, 'mask': mask, 'inpaint_rect': [x1, y1, x2, y2], 'inpainted': inpainted}
                     self.finish_blktrans_stage.emit('inpaint', int((ii+1) * progress_prod))
         self.finish_blktrans.emit(mode, blk_ids)
 
     def _imgtrans_pipeline(self):
-        self.detect_counter = 0
-        self.ocr_counter = 0
-        self.translate_counter = 0
-        self.inpaint_counter = 0
-        
-        # 如果指定了pages_to_process，只处理这些页面
-        all_pages = list(self.imgtrans_proj.pages.keys())
-        if self.pages_to_process is not None and len(self.pages_to_process) > 0:
-            pages_to_iterate = self.pages_to_process
-            self.num_pages = num_pages = len(self.pages_to_process)
-            # 建立处理索引到实际页面索引的映射
-            for process_idx, page_name in enumerate(pages_to_iterate):
-                if page_name in all_pages:
-                    self.process_idx_to_page_idx[process_idx] = all_pages.index(page_name)
-            LOGGER.info(f'Processing specific pages: {len(pages_to_iterate)} pages')
+        self.detect_counter = self.ocr_counter = self.translate_counter = self.inpaint_counter = 0
+        proj = self.imgtrans_proj
+        names = proj.pages if self.pages_to_process is None else dict.fromkeys(self.pages_to_process)
+        page_indices = {name: proj.pagename2idx(name) for name in names}
+        missing = [name for name, idx in page_indices.items() if idx < 0]
+        if missing:
+            raise ValueError("Unknown project pages: " + ", ".join(missing))
+        self.num_pages = len(page_indices)
+        job = (self.active_job_id or "")[:8]
+        LOGGER.info(f"[JOB {job}] Processing {self.num_pages} pages.")
+
+        enable_detect = cfg_module.enable_detect
+        enable_ocr = cfg_module.enable_ocr
+        enable_inpaint = cfg_module.enable_inpaint
+        enable_translate = cfg_module.enable_translate
+        stage_codes = (RunStatus.FIN_OCR if enable_ocr else 0) | (RunStatus.FIN_INPAINT if enable_inpaint else 0)
+        if enable_ocr or enable_translate:
+            stage_codes |= RunStatus.FIN_TRANSLATE
+        if enable_detect:
+            stage_codes = RunStatus.FIN_ALL
+        translator = self.translator if enable_translate else None
+        chapter_translate = getattr(translator, "translate_chapter_batch", None)
+        parallel_translate = (translator is not None and chapter_translate is None
+                              and not translator.low_vram_mode and not translator.is_computational_intensive())
+        self.translate_thread.imgtrans_proj = proj
+        proxy = None
+        ready_pages = {}
+        translated = set()
+
+        if chapter_translate is not None:
+            from modules.translators.translation_proxy import TranslationProxy
+            proxy = TranslationProxy()
+            proxy.start_session(list(page_indices.values()), {idx: name for name, idx in page_indices.items()})
+            self.translation_proxy = proxy
+        elif parallel_translate and not self.stop_event.is_set():
+            self.translate_thread.runTranslatePipeline(proj)
         else:
-            pages_to_iterate = all_pages
-            self.num_pages = num_pages = len(self.imgtrans_proj.pages)
-            # 处理索引等于实际页面索引
-            for i in range(num_pages):
-                self.process_idx_to_page_idx[i] = i
-            LOGGER.info(f'Processing all {num_pages} pages')
-        self.textdetect_thread.num_process_pages = self.num_pages
-        self.ocr_thread.num_process_pages = self.num_pages
-        self.inpaint_thread.num_process_pages = self.num_pages
-        self.translate_thread.num_process_pages = self.num_pages
+            parallel_translate = False
 
-        low_vram_trans = False
-        use_chapter_batch = False
-        translation_proxy = None
-        if self.translator is not None:
-            low_vram_trans = self.translator.low_vram_mode
-            use_chapter_batch = cfg_module.enable_translate and hasattr(self.translator, "translate_chapter_batch")
-            if use_chapter_batch:
-                self.parallel_trans = False
-                from modules.translators.translation_proxy import TranslationProxy
-                translation_proxy = TranslationProxy()
-                session_page_indices = [self.imgtrans_proj.pagename2idx(p) for p in pages_to_iterate]
-                session_page_names = {self.imgtrans_proj.pagename2idx(p): p for p in pages_to_iterate}
-                translation_proxy.start_session(session_page_indices, page_names=session_page_names, timeout_seconds=120.0)
-            else:
-                self.parallel_trans = not self.translator.is_computational_intensive() and not low_vram_trans
-        else:
-            self.parallel_trans = False
-        if self.parallel_trans and cfg_module.enable_translate:
-            self.translate_thread.runTranslatePipeline(self.imgtrans_proj)
-
-        current_job_id = self.active_job_id or "job_default"
-        LOGGER.info(f"🚀 [JOB {current_job_id[:8]}] CREATED -> Processing {len(pages_to_iterate)} pages")
-
-        for imgname in pages_to_iterate:
-            
-            # Check for cancellation or stale job ID
-            if self.stop_requested or (self.active_job_id != current_job_id):
-                LOGGER.warning(f"🛑 [JOB {current_job_id[:8]}] Pipeline stopped or superseded by new job (Active: {self.active_job_id[:8] if self.active_job_id else 'None'})")
-                if translation_proxy:
-                    translation_proxy.cancel_session()
-                self.pipeline_stopped.emit()
-                return
-                
-            LOGGER.info(f"🚀 [JOB {current_job_id[:8]}] [Bắt Đầu] Đang xử lý trang truyện '{imgname}'...")
-            img = self.imgtrans_proj.read_img(imgname)
-            mask = blk_list = None
-            need_save_mask = False
-            blk_removed: List[TextBlock] = []
-            if cfg_module.enable_detect:
-                LOGGER.info(f"🔍 [JOB {current_job_id[:8]}] DETECTING: Đang quét phát hiện bong bóng thoại & khối chữ...")
+        try:
+            for name, idx in page_indices.items():
+                if self.stop_event.is_set():
+                    break
+                proj.set_result_pending(name)
+                proj.clear_page_progress(name, stage_codes)
+                LOGGER.info(f"[JOB {job}] Processing page '{name}'.")
+                stage_error = self.tr('Could not read page.')
+                stage_type = 'PageReadFailed'
                 try:
-                    mask, blk_list = self.textdetector.detect(img, self.imgtrans_proj)
-                    need_save_mask = True
-                    LOGGER.info(f"✓ [JOB {current_job_id[:8]}] DETECTED: Phát hiện thành công {len(blk_list)} khối văn bản.")
-                except Exception as e:
-                    create_error_dialog(e, self.tr('Text Detection Failed.'), 'TextDetectFailed')
-                    blk_list = []
-                self.detect_counter += 1
-                if pcfg.module.keep_exist_textlines:
-                    blk_list = self.imgtrans_proj.pages[imgname] + blk_list
-                    blk_list = sort_regions(blk_list)
-                    existed_mask = self.imgtrans_proj.load_mask_by_imgname(imgname)
-                    if existed_mask is not None:
-                        mask = np.bitwise_or(mask, existed_mask)
-                self.imgtrans_proj.pages[imgname] = list(blk_list)
-
-                if mask is not None and not cfg_module.enable_ocr:
-                    self.imgtrans_proj.save_mask(imgname, mask)
-                    need_save_mask = False
-                    
-                self.imgtrans_proj.update_page_progress(imgname, RunStatus.FIN_DET)
-                self.update_detect_progress.emit(self.detect_counter)
-
-            if blk_list is None:
-                blk_list = list(self.imgtrans_proj.pages[imgname]) if imgname in self.imgtrans_proj.pages else []
-
-            detected_count = len(blk_list) if blk_list is not None else (len(self.imgtrans_proj.pages[imgname]) if imgname in self.imgtrans_proj.pages else 0)
-
-            # Check for cancellation before OCR
-            if self.stop_requested or (self.active_job_id != current_job_id):
-                LOGGER.warning(f"🛑 [JOB {current_job_id[:8]}] Pipeline stopped or superseded before OCR on '{imgname}'")
-                if translation_proxy:
-                    translation_proxy.cancel_session()
-                self.pipeline_stopped.emit()
-                return
-
-            if cfg_module.enable_ocr:
-                LOGGER.info(f"📖 [JOB {current_job_id[:8]}] OCR_RUNNING: Đang nhận diện ký tự ({len(blk_list)} khối)...")
-                try:
-                    self.ocr.run_ocr(img, blk_list)
-
-                    # Check for cancellation during/after OCR
-                    if self.stop_requested or (self.active_job_id != current_job_id):
-                        LOGGER.warning(f"🛑 [JOB {current_job_id[:8]}] Pipeline stopped or superseded during OCR on '{imgname}'")
-                        if translation_proxy:
-                            translation_proxy.cancel_session()
-                        self.pipeline_stopped.emit()
-                        return
-
-                    ocr_valid_count = sum(1 for b in blk_list if b.get_text() and b.get_text().strip())
-                    LOGGER.info(f"✓ [JOB {current_job_id[:8]}] OCR_VALIDATED: Nhận diện hoàn tất {len(blk_list)}/{detected_count} khối thoại (Không rỗng: {ocr_valid_count}/{detected_count}).")
-                    
-                    # Hard assertion: All detected boxes must be retained through OCR
-                    if len(blk_list) != detected_count:
-                        LOGGER.error(f"❌ [OCR INTEGRITY ERROR] Detected {detected_count} boxes but OCR yielded {len(blk_list)} blocks on '{imgname}'!")
-                        raise RuntimeError(f"OCR Integrity Error: Expected {detected_count} blocks, got {len(blk_list)} on '{imgname}'")
-                except Exception as e:
-                    if self.stop_requested or (self.active_job_id != current_job_id):
-                        LOGGER.warning(f"🛑 [JOB {current_job_id[:8]}] Pipeline stopped or superseded on '{imgname}' (suppressing error dialog)")
-                        if translation_proxy:
-                            translation_proxy.cancel_session()
-                        self.pipeline_stopped.emit()
-                        return
-                    create_error_dialog(e, self.tr('OCR Failed.'), 'OCRFailed')
-                    if translation_proxy:
-                        p_idx = self.imgtrans_proj.pagename2idx(imgname)
-                        translation_proxy.mark_page_failed(p_idx, str(e))
-                self.ocr_counter += 1
-
-                if pcfg.restore_ocr_empty:
-                    blk_list_updated = []
-                    for blk in blk_list:
-                        text = blk.get_text()
-                        if text_is_empty(text):
-                            blk_removed.append(blk)
-                        else:
-                            blk_list_updated.append(blk)
-
-                    if len(blk_removed) > 0:
-                        blk_list.clear()
-                        blk_list += blk_list_updated
-                        
+                    img = proj.read_img(name) if enable_detect or enable_ocr or enable_inpaint else None
+                    blocks = proj.pages[name]
+                    mask = None
+                    if enable_detect:
+                        stage_error, stage_type = self.tr('Text Detection Failed.'), 'TextDetectFailed'
+                        mask, detected = self.textdetector.detect(img, proj)
+                        if self.stop_event.is_set():
+                            break
+                        if pcfg.module.keep_exist_textlines:
+                            detected = sort_regions(blocks + detected)
+                            previous_mask = proj.load_mask_by_imgname(name)
+                            if previous_mask is not None:
+                                mask = previous_mask if mask is None else np.bitwise_or(mask, previous_mask)
                         if mask is None:
-                            mask = self.imgtrans_proj.load_mask_by_imgname(imgname)
-                        if mask is not None:
-                            inpainted = None
-                            if not cfg_module.enable_inpaint:
-                                inpainted = self.imgtrans_proj.load_inpainted_by_imgname(imgname)
-                            for blk in blk_removed:
-                                xywh = blk.bounding_rect()
-                                blk_mask, xyxy = get_block_mask(xywh, mask, blk.angle)
-                                x1, y1, x2, y2 = xyxy
-                                if blk_mask is not None:
-                                    mask[y1: y2, x1: x2] = 0
-                                    if inpainted is not None:
-                                        mskpnt = np.where(blk_mask)
-                                        inpainted[y1: y2, x1: x2][mskpnt] = img[y1: y2, x1: x2][mskpnt]
-                                    need_save_mask = True
-                            if inpainted is not None and need_save_mask:
-                                self.imgtrans_proj.save_inpainted(imgname, inpainted)
-                            if need_save_mask:
-                                self.imgtrans_proj.save_mask(imgname, mask)
-                                need_save_mask = False
+                            if detected:
+                                raise ValueError(f"No detection mask for '{name}'.")
+                            mask = np.zeros(img.shape[:2], dtype=np.uint8)
+                        proj.save_mask(name, mask)
+                        proj.pages[name] = blocks = detected
+                        proj.update_page_progress(name, RunStatus.FIN_DET)
+                        self.detect_counter += 1
+                        self.update_detect_progress.emit(self.detect_counter)
 
-                self.imgtrans_proj.update_page_progress(imgname, RunStatus.FIN_OCR)
-                self.update_ocr_progress.emit(self.ocr_counter)
+                    if enable_ocr:
+                        stage_error, stage_type = self.tr('OCR Failed.'), 'OCRFailed'
+                        if self.stop_event.is_set():
+                            break
+                        if blocks:
+                            blocks = self._ocr_page(img, blocks, name)
+                            if self.stop_event.is_set():
+                                break
+                            if pcfg.restore_ocr_empty:
+                                blocks, mask = self._restore_empty_ocr(name, img, blocks, mask, enable_inpaint)
+                            proj.pages[name] = blocks
+                        proj.update_page_progress(name, RunStatus.FIN_OCR)
+                        self.ocr_counter += 1
+                        self.update_ocr_progress.emit(self.ocr_counter)
 
-            if need_save_mask and mask is not None:
-                self.imgtrans_proj.save_mask(imgname, mask)
-                need_save_mask = False
+                    if enable_inpaint:
+                        stage_error, stage_type = self.tr('Inpainting Failed.'), 'InpaintFailed'
+                        if self.stop_event.is_set():
+                            break
+                        if mask is None:
+                            mask = proj.load_mask_by_imgname(name)
+                        if mask is None and blocks:
+                            raise ValueError(f"No inpainting mask for '{name}'.")
+                        inpainted = self.inpainter.inpaint(img, mask, blocks) if mask is not None and np.any(mask) else img
+                        if self.stop_event.is_set():
+                            break
+                        if inpainted is None or inpainted.shape != img.shape:
+                            raise ValueError(f"Invalid inpainting output for '{name}'.")
+                        proj.save_inpainted(name, inpainted)
+                        proj.update_page_progress(name, RunStatus.FIN_INPAINT)
+                        self.inpaint_counter += 1
+                        self.update_inpaint_progress.emit(self.inpaint_counter)
+                except Exception as e:
+                    if self.stop_event.is_set():
+                        break
+                    if proxy is not None:
+                        proxy.mark_page_failed(idx, str(e))
+                    create_error_dialog(e, stage_error, stage_type)
+                    continue
 
-            # Check for cancellation before inpainting
-            if self.stop_requested or (self.active_job_id != current_job_id):
-                LOGGER.warning(f"🛑 [JOB {current_job_id[:8]}] Pipeline stopped or superseded before inpaint on '{imgname}'")
-                if translation_proxy:
-                    translation_proxy.cancel_session()
-                self.pipeline_stopped.emit()
-                return
-
-            if cfg_module.enable_inpaint:
-                LOGGER.info(f"🎨 [JOB {current_job_id[:8]}] INPAINTING: Đang xóa chữ và khôi phục nền ảnh...")
-                if mask is None:
-                    mask = self.imgtrans_proj.load_mask_by_imgname(imgname)
-                    
-                if mask is not None:
-                    try:
-                        inpainted = self.inpainter.inpaint(img, mask, blk_list)
-                        self.imgtrans_proj.save_inpainted(imgname, inpainted)
-                        LOGGER.info(f"✓ [JOB {current_job_id[:8]}] INPAINT_VALIDATED: Khôi phục nền hoàn tất.")
-                    except Exception as e:
-                        if self.stop_requested or (self.active_job_id != current_job_id):
-                            LOGGER.warning(f"🛑 [JOB {current_job_id[:8]}] Pipeline stopped or superseded during inpaint on '{imgname}'")
-                            if translation_proxy:
-                                translation_proxy.cancel_session()
-                            self.pipeline_stopped.emit()
-                            return
-                        create_error_dialog(e, self.tr('Inpainting Failed.'), 'InpaintFailed')
-                        if translation_proxy:
-                            p_idx = self.imgtrans_proj.pagename2idx(imgname)
-                            translation_proxy.mark_page_failed(p_idx, str(e))
-                    
-                self.inpaint_counter += 1
-                self.imgtrans_proj.update_page_progress(imgname, RunStatus.FIN_INPAINT)
-                self.update_inpaint_progress.emit(self.inpaint_counter)
-
-            # Check for cancellation before translation
-            if self.stop_requested or (self.active_job_id != current_job_id):
-                LOGGER.warning(f"🛑 [JOB {current_job_id[:8]}] Pipeline stopped or superseded before translation on '{imgname}'")
-                if translation_proxy:
-                    translation_proxy.cancel_session()
-                self.pipeline_stopped.emit()
-                return
-
-            if cfg_module.enable_translate:
-                if use_chapter_batch and translation_proxy is not None:
-                    # Page Completion Barrier: Enqueue ONLY after OCR & Inpaint are complete
-                    p_idx = self.imgtrans_proj.pagename2idx(imgname)
-                    page_dialogues = []
-                    for d_id, blk in enumerate(blk_list, start=1):
-                        txt = blk.get_text() if hasattr(blk, "get_text") else str(blk)
-                        if txt and txt.strip():
-                            page_dialogues.append({
-                                "id": d_id,
-                                "text": txt.strip(),
-                                "reading_order": d_id,
-                                "block_type": "DIALOGUE" if getattr(blk, "is_balloon", True) else "NARRATION",
+                if self.stop_event.is_set():
+                    break
+                ready_pages[name] = []
+                if proxy is not None:
+                    dialogues = []
+                    for block_id, block in enumerate(blocks, start=1):
+                        text = block.get_text().strip()
+                        if text:
+                            ready_pages[name].append((block_id, block))
+                            dialogues.append({
+                                "id": block_id,
+                                "text": text,
+                                "reading_order": block_id,
+                                "block_type": "DIALOGUE" if block.is_in_balloon() else "NARRATION",
                             })
-                    translation_proxy.mark_page_completed(p_idx, page_dialogues, page_name=imgname)
-                    LOGGER.info(f"⏳ [JOB {current_job_id[:8]}] Đã đệm {len(page_dialogues)} câu thoại của trang '{imgname}' (chờ gộp chương).")
-                else:
-                    if self.parallel_trans:
-                        self.translate_thread.push_pagekey_queue(imgname)
-                    elif not low_vram_trans:
-                        page_ctx = self.translate_thread._extract_page_context(self.imgtrans_proj.pages, imgname) if hasattr(self, "translate_thread") else None
-                        self.translator.translate_textblk_lst(blk_list, page_context=page_ctx)
-                        self.translate_counter += 1
-                        self.update_translate_progress.emit(self.translate_counter)
-                        LOGGER.info(f"✓ [JOB {current_job_id[:8]}] Đã dịch xong trang '{imgname}'.")
-        
-        # PHASE 2: CHAPTER BATCH TRANSLATION DISPATCH (Luồng A - Mode 1)
-        if cfg_module.enable_translate and translation_proxy is not None and not translation_proxy.is_empty():
-            if not self.stop_requested and self.active_job_id == current_job_id and not translation_proxy.is_cancelled():
-                LOGGER.info(f"🌐 [JOB {current_job_id[:8]}] TRANSLATING: Đang gửi toàn bộ {translation_proxy.total_dialogues_count()} câu thoại của {len(pages_to_iterate)} trang tới Gemini...")
-                if hasattr(self.translator, "translate_chapter_batch"):
+                    proxy.mark_page_completed(idx, dialogues)
+                elif parallel_translate:
+                    self.translate_thread.pipeline_pagekey_queue.put(name)
+                elif enable_translate:
+                    if self.translate_thread._translate_page(proj.pages, name, self.stop_event):
+                        self._finish_page_translation(name, translated)
+
+            if proxy is not None and not self.stop_event.is_set():
+                results = {}
+                chapter_error = False
+                if not proxy.is_empty():
                     try:
-                        result_map = self.translator.translate_chapter_batch(
-                            translation_proxy,
-                            src_lang=cfg_module.translate_source,
-                            tgt_lang=cfg_module.translate_target
-                        )
-                        # Unpack results into each page
-                        for imgname in pages_to_iterate:
-                            p_idx = self.imgtrans_proj.pagename2idx(imgname)
-                            blk_list = self.imgtrans_proj.pages.get(imgname, [])
-                            page_trans_map = result_map.get(p_idx, {})
-                            for d_id, blk in enumerate(blk_list, start=1):
-                                res_item = page_trans_map.get(d_id) or page_trans_map.get(str(d_id))
-                                if res_item:
-                                    blk.translation = res_item.get("translation", "")
-                                    if hasattr(blk, "emotion_tag"):
-                                        blk.emotion_tag = res_item.get("emotion_tag", "normal")
-                            
-                            self.translate_counter += 1
-                            self.imgtrans_proj.update_page_progress(imgname, RunStatus.FIN_TRANSLATE)
-                            self.update_translate_progress.emit(self.translate_counter)
-                            LOGGER.info(f"✓ [JOB {current_job_id[:8]}] TRANSLATED: Đã gán bản dịch nhất quán cho trang '{imgname}'.")
+                        results = chapter_translate(proxy, src_lang=cfg_module.translate_source,
+                                                    tgt_lang=cfg_module.translate_target)
+                        if not isinstance(results, dict):
+                            raise TypeError("Invalid chapter translation results.")
                     except Exception as e:
-                        LOGGER.error(f"❌ [JOB {current_job_id[:8]}] [Chapter Batch Translation Error] {e}. Fallback to per-page translation...")
-                        for imgname in pages_to_iterate:
-                            blk_list = self.imgtrans_proj.pages.get(imgname, [])
-                            page_ctx = self.translate_thread._extract_page_context(self.imgtrans_proj.pages, imgname) if hasattr(self, "translate_thread") else None
-                            self.translator.translate_textblk_lst(blk_list, page_context=page_ctx)
-                            self.translate_counter += 1
-                            self.imgtrans_proj.update_page_progress(imgname, RunStatus.FIN_TRANSLATE)
-                            self.update_translate_progress.emit(self.translate_counter)
+                        if self.stop_event.is_set():
+                            return
+                        results = {}
+                        chapter_error = True
+                        create_error_dialog(e, self.tr('Translation Failed.'), 'TranslationFailed')
+
+                incomplete = []
+                for name, expected in ready_pages.items():
+                    if self.stop_event.is_set():
+                        break
+                    page_results = results.get(page_indices[name]) or {}
+                    items = [page_results.get(d_id) or page_results.get(str(d_id)) for d_id, _ in expected]
+                    if any(not item or not item.get("translation", "").strip() for item in items):
+                        incomplete.append(name)
+                        continue
+                    for (_, blk), item in zip(expected, items):
+                        blk.translation = item["translation"]
+                        blk.emotion_tag = item.get("emotion_tag", "normal")
+                    self._finish_page_translation(name, translated)
+
+                if incomplete and not chapter_error:
+                    error = ValueError("Incomplete chapter translation on " + ", ".join(incomplete))
+                    create_error_dialog(error, self.tr('Translation Failed.'), 'TranslationFailed')
+        finally:
+            if parallel_translate:
+                if self.stop_event.is_set():
+                    self.translate_thread.requestStop()
                 else:
-                    for imgname in pages_to_iterate:
-                        blk_list = self.imgtrans_proj.pages.get(imgname, [])
-                        page_ctx = self.translate_thread._extract_page_context(self.imgtrans_proj.pages, imgname) if hasattr(self, "translate_thread") else None
-                        self.translator.translate_textblk_lst(blk_list, page_context=page_ctx)
-                        self.translate_counter += 1
-                        self.imgtrans_proj.update_page_progress(imgname, RunStatus.FIN_TRANSLATE)
-                        self.update_translate_progress.emit(self.translate_counter)
+                    self.translate_thread.pipeline_pagekey_queue.put(None)
+                self.translate_thread.wait()
+                translated = self.translate_thread.translated_pages
+                self.translate_counter = len(translated)
+                self.translate_thread.pipeline_pagekey_queue = None
+            self.translation_proxy = None
+            self.completed_page_indices = [idx for name, idx in page_indices.items()
+                                           if name in ready_pages and (not enable_translate or name in translated)]
 
-        # PHASE 3: FINAL ATOMIC VALIDATION & SYNCHRONOUS UI NOTIFICATION
-        if not self.stop_requested and (self.active_job_id == current_job_id):
-            LOGGER.info(f"✨ [JOB {current_job_id[:8]}] ATOMIC_COMMIT: Toàn bộ {len(pages_to_iterate)} trang đã hoàn tất mọi công đoạn và kiểm định hợp lệ.")
-            for imgname in pages_to_iterate:
-                if self.stop_requested or (self.active_job_id != current_job_id):
-                    LOGGER.warning(f"🛑 [JOB {current_job_id[:8]}] Commit aborted due to cancellation or stale state.")
-                    self.pipeline_stopped.emit()
-                    return
-                p_idx = self.imgtrans_proj.pagename2idx(imgname)
-                self.page_trans_finished.emit(p_idx)
-            if not self.stop_requested and (self.active_job_id == current_job_id):
-                LOGGER.info(f"🎉 [JOB {current_job_id[:8]}] COMPLETED: Pipeline finished successfully.")
-                self.pipeline_finished.emit()
-                soft_empty_cache()
-        else:
-            self.pipeline_stopped.emit()
+    def _ocr_page(self, img, blocks, name):
+        ocr_blocks = list(blocks)
+        previous_text = [blk.text for blk in blocks]
+        success = False
+        try:
+            self.ocr.run_ocr(img, ocr_blocks)
+            if len(ocr_blocks) != len(blocks):
+                raise RuntimeError(f"OCR changed the number of text blocks on '{name}'.")
+            success = not self.stop_event.is_set()
+        finally:
+            if not success:
+                for blk, text in zip(blocks, previous_text):
+                    blk.text = text
+        return ocr_blocks
 
-    def detect_finished(self) -> bool:
-        if self.imgtrans_proj is None:
-            return True
-        return self.detect_counter == self.num_pages or not cfg_module.enable_detect
+    def _restore_empty_ocr(self, name, img, blocks, mask, enable_inpaint):
+        kept, removed = [], []
+        for blk in blocks:
+            (removed if text_is_empty(blk.get_text()) else kept).append(blk)
+        if not removed:
+            return blocks, mask
 
-    def ocr_finished(self) -> bool:
-        if self.imgtrans_proj is None:
-            return True
-        return self.ocr_counter == self.num_pages or not cfg_module.enable_ocr
+        if mask is None:
+            mask = self.imgtrans_proj.load_mask_by_imgname(name)
+        if mask is not None:
+            inpainted = None if enable_inpaint else self.imgtrans_proj.load_inpainted_by_imgname(name)
+            changed = False
+            for blk in removed:
+                blk_mask, xyxy = get_block_mask(blk.bounding_rect(), mask, blk.angle)
+                if blk_mask is not None:
+                    x1, y1, x2, y2 = xyxy
+                    mask[y1:y2, x1:x2] = 0
+                    if inpainted is not None:
+                        points = np.where(blk_mask)
+                        inpainted[y1:y2, x1:x2][points] = img[y1:y2, x1:x2][points]
+                    changed = True
+            if changed:
+                if inpainted is not None:
+                    self.imgtrans_proj.save_inpainted(name, inpainted)
+                self.imgtrans_proj.save_mask(name, mask)
+        return kept, mask
 
-    def translate_finished(self) -> bool:
-        if self.imgtrans_proj is None \
-            or not cfg_module.enable_ocr \
-            or not cfg_module.enable_translate:
-            return True
-        if self.parallel_trans:
-            # 检查翻译计数器是否达到需要处理的页面数
-            return self.translate_thread.finished_counter >= self.num_pages
-        return self.translate_counter == self.num_pages or not cfg_module.enable_translate
-
-    def inpaint_finished(self) -> bool:
-        if self.imgtrans_proj is None or not cfg_module.enable_inpaint:
-            return True
-        return self.inpaint_counter == self.num_pages or not cfg_module.enable_inpaint
+    def _finish_page_translation(self, name, translated):
+        self.imgtrans_proj.update_page_progress(name, RunStatus.FIN_TRANSLATE)
+        translated.add(name)
+        self.translate_counter += 1
+        self.update_translate_progress.emit(self.translate_counter)
 
     def run(self):
-        if self.job is not None:
-            self.job()
-        self.job = None
-
-    def recent_finished_index(self, ref_counter: int) -> int:
-        if cfg_module.enable_detect:
-            ref_counter = min(ref_counter, self.detect_counter)
-        if cfg_module.enable_ocr:
-            ref_counter = min(ref_counter, self.ocr_counter)
-        if cfg_module.enable_inpaint:
-            ref_counter = min(ref_counter, self.inpaint_counter)
-        if cfg_module.enable_translate:
-            if self.parallel_trans:
-                ref_counter = min(ref_counter, self.translate_thread.finished_counter)
-            else:
-                ref_counter = min(ref_counter, self.translate_counter)
-
-        process_idx = ref_counter - 1
-        # 将处理索引转换为实际页面索引
-        if hasattr(self, 'process_idx_to_page_idx') and process_idx in self.process_idx_to_page_idx:
-            return self.process_idx_to_page_idx[process_idx]
-        return process_idx
+        job, self.job = self.job, None
+        try:
+            for thread in (self.textdetect_thread, self.ocr_thread, self.inpaint_thread, self.translate_thread):
+                thread.wait()
+            if job is not None and not self.stop_event.is_set():
+                job()
+        except Exception as e:
+            if not self.stop_event.is_set():
+                create_error_dialog(e, self.tr('Image Translation Failed.'), 'ImgtransFailed')
 
 
 def unload_modules(self, module_names):
     model_deleted = False
     for module in module_names:
         module: BaseModule = getattr(self, module)
-        model_deleted = model_deleted or module.unload_model()
+        if module is not None:
+            model_deleted = module.unload_model() or model_deleted
     if model_deleted:
         soft_empty_cache()
 
@@ -806,23 +687,21 @@ class ModuleManager(QObject):
 
     finish_translate_page = Signal(str)
     canvas_inpaint_finished = Signal(dict)
-    inpaint_th_finished = Signal()
 
     imgtrans_pipeline_finished = Signal()
+    imgtrans_pipeline_stopped = Signal()
     blktrans_pipeline_finished = Signal(int, list)
     page_trans_finished = Signal(int)
 
     run_canvas_inpaint = False
-    is_waiting_th = False
-    block_set_inpainter = False
+    pipeline_busy = False
 
     def __init__(self, 
                  imgtrans_proj: ProjImgTrans,
                  *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.imgtrans_proj = imgtrans_proj
-        self.check_inpaint_fin_timer = QTimer(self)
-        self.check_inpaint_fin_timer.timeout.connect(self.check_inpaint_th_finished)
+        self._pending_module_changes = {}
 
     def setupThread(self, config_panel: ConfigPanel, imgtrans_progress_msgbox: ImgtransProgressMessageBox, ocr_postprocess: Callable = None, translate_preprocess: Callable = None, translate_postprocess: Callable = None):
         self.textdetect_thread = TextDetectThread()
@@ -846,9 +725,9 @@ class ModuleManager(QObject):
         self.imgtrans_thread.update_inpaint_progress.connect(self.on_update_inpaint_progress)
         self.imgtrans_thread.finish_blktrans_stage.connect(self.on_finish_blktrans_stage)
         self.imgtrans_thread.finish_blktrans.connect(self.on_finish_blktrans)
-        self.imgtrans_thread.page_trans_finished.connect(self.page_trans_finished)
-        self.imgtrans_thread.pipeline_finished.connect(self.on_pipeline_finished)
-        self.imgtrans_thread.pipeline_stopped.connect(self.on_imgtrans_thread_stopped)
+        self.imgtrans_thread.finished.connect(self.on_imgtrans_thread_finished)
+        for thread in (self.textdetect_thread, self.ocr_thread, self.inpaint_thread, self.translate_thread):
+            thread.finished.connect(self._start_pending_modules)
 
         self.translator_panel = translator_panel = config_panel.trans_config_panel        
         translator_params = merge_config_module_params(cfg_module.translator_params, GET_VALID_TRANSLATORS(), TRANSLATORS.get)
@@ -887,7 +766,8 @@ class ModuleManager(QObject):
 
 
     def unload_all_models(self):
-        unload_modules(self, {'textdetector', 'inpainter', 'ocr', 'translator'})
+        if not self.workers_busy:
+            unload_modules(self, {'textdetector', 'inpainter', 'ocr', 'translator'})
 
     @property
     def translator(self) -> BaseTranslator:
@@ -905,54 +785,43 @@ class ModuleManager(QObject):
     def ocr(self) -> OCRBase:
         return self.ocr_thread.ocr
 
+    @property
+    def workers_busy(self):
+        return self.pipeline_busy or any(thread.isRunning() for thread in
+            (self.imgtrans_thread, self.textdetect_thread, self.ocr_thread, self.inpaint_thread, self.translate_thread))
+
     def translatePage(self, run_target: bool, page_key: str):
-        if not run_target:
-            if self.translate_thread.isRunning():
-                LOGGER.warning('Terminating a running translation thread.')
-                self.translate_thread.terminate()
+        if self.pipeline_busy or self.imgtrans_thread.isRunning():
             return
-        self.translate_thread.translatePage(self.imgtrans_proj.pages, page_key)
+        if not run_target:
+            self.translate_thread.requestStop()
+        elif not self.translate_thread.isRunning():
+            self.translate_thread.translatePage(self.imgtrans_proj, page_key)
 
     def inpainterBusy(self):
-        return self.inpaint_thread.isRunning()
+        return self.pipeline_busy or self.imgtrans_thread.isRunning() or self.inpaint_thread.isRunning()
 
     def inpaint(self, img: np.ndarray, mask: np.ndarray, img_key: str = None, inpaint_rect = None, **kwargs):
-        if self.inpaint_thread.isRunning():
+        if self.inpainterBusy():
+            self.run_canvas_inpaint = False
             LOGGER.warning('Waiting for inpainting to finish')
             return
         self.inpaint_thread.inpaint(img, mask, img_key, inpaint_rect)
 
     def terminateRunningThread(self):
-        if self.textdetect_thread.isRunning():
-            self.textdetect_thread.quit()
-        if self.ocr_thread.isRunning():
-            self.ocr_thread.quit()
-        if self.inpaint_thread.isRunning():
-            self.inpaint_thread.quit()
-        if self.translate_thread.isRunning():
-            self.translate_thread.quit()
-
-    def check_inpaint_th_finished(self):
-        if self.inpaint_thread.isRunning():
-            return
-        self.block_set_inpainter = False
-        self.check_inpaint_fin_timer.stop()
-        self.inpaint_th_finished.emit()
+        self._pending_module_changes.clear()
+        self.translate_thread.requestStop()
 
     def runImgtransPipeline(self, pages_to_process=None):
+        if self.pipeline_busy or self.imgtrans_thread.isRunning():
+            return
         if self.imgtrans_proj.is_empty:
             LOGGER.info('proj file is empty, nothing to do')
             self.progress_msgbox.hide()
             return
-        self.last_finished_index = -1
-        self.terminateRunningThread()
-        
-        if cfg_module.all_stages_disabled() and self.imgtrans_proj is not None and self.imgtrans_proj.num_pages > 0:
-            for ii in range(self.imgtrans_proj.num_pages):
-                self.page_trans_finished.emit(ii)
-            self.imgtrans_pipeline_finished.emit()
-            return
-        
+        self.pipeline_busy = True
+        self.translate_thread.requestStop()
+
         self.progress_msgbox.detect_bar.setVisible(cfg_module.enable_detect)
         self.progress_msgbox.ocr_bar.setVisible(cfg_module.enable_ocr)
         self.progress_msgbox.translate_bar.setVisible(cfg_module.enable_translate)
@@ -964,10 +833,14 @@ class ModuleManager(QObject):
     def stopImgtransPipeline(self):
         """停止图像翻译流程"""
         LOGGER.info('Stopping image translation pipeline...')
-        self.imgtrans_thread.requestStop()
+        if self.imgtrans_thread.isRunning():
+            self.imgtrans_thread.requestStop()
 
     def runBlktransPipeline(self, blk_list: List[TextBlock], tgt_img: np.ndarray, mode: int, blk_ids: List[int], tgt_mask):
-        self.terminateRunningThread()
+        if self.pipeline_busy or self.imgtrans_thread.isRunning():
+            return
+        self.pipeline_busy = True
+        self.translate_thread.requestStop()
         self.progress_msgbox.hide_all_bars()
         if mode >= 0 and mode < 3:
             self.progress_msgbox.ocr_bar.show()
@@ -991,12 +864,24 @@ class ModuleManager(QObject):
         
     def on_finish_blktrans(self, mode: int, blk_ids: List):
         self.blktrans_pipeline_finished.emit(mode, blk_ids)
-        self.progress_msgbox.hide()
 
-    def on_pipeline_finished(self):
-        """Authoritative completion: All pages, OCR, inpainting, and translation verified."""
+    def on_imgtrans_thread_finished(self):
+        self.imgtrans_thread.wait()
         self.progress_msgbox.hide()
-        self.imgtrans_pipeline_finished.emit()
+        thread = self.imgtrans_thread
+        if thread.active_job_id is not None:
+            for page_index in thread.completed_page_indices:
+                self.page_trans_finished.emit(page_index)
+            self.pipeline_busy = False
+            if not thread.stop_event.is_set() and len(thread.completed_page_indices) == thread.num_pages:
+                LOGGER.info(f"[JOB {thread.active_job_id[:8]}] Pipeline finished successfully.")
+                self.imgtrans_pipeline_finished.emit()
+            else:
+                LOGGER.warning(f"[JOB {thread.active_job_id[:8]}] Pipeline ended with incomplete pages.")
+                self.imgtrans_pipeline_stopped.emit()
+        else:
+            self.pipeline_busy = False
+        self._start_pending_modules()
 
     def on_update_detect_progress(self, progress: int):
         if 'detect' in shared.pbar:
@@ -1022,79 +907,40 @@ class ModuleManager(QObject):
         progress_pct = int(progress / max(1, self.imgtrans_thread.num_pages) * 100)
         self.progress_msgbox.updateInpaintProgress(progress_pct)
 
-    def progress(self):
-        progress = {}
-        num_pages = max(1, self.imgtrans_thread.num_pages)
-        if cfg_module.enable_detect:
-            progress['detect'] = self.imgtrans_thread.detect_counter / num_pages
-        if cfg_module.enable_ocr:
-            progress['ocr'] = self.imgtrans_thread.ocr_counter / num_pages
-        if cfg_module.enable_inpaint:
-            progress['inpaint'] = self.imgtrans_thread.inpaint_counter / num_pages
-        if cfg_module.enable_translate:
-            progress['translate'] = self.imgtrans_thread.translate_counter / num_pages
-        return progress
+    def _queue_module_change(self, thread, setter, name):
+        self._pending_module_changes[thread] = (setter, name)
+        self._start_pending_modules()
 
-    def proj_finished(self):
-        if self.imgtrans_thread.detect_finished() \
-            and self.imgtrans_thread.ocr_finished() \
-                and self.imgtrans_thread.translate_finished() \
-                    and self.imgtrans_thread.inpaint_finished():
-            return True
-        return False
-
-    def finishImgtransPipeline(self):
-        if self.proj_finished():
-            self.progress_msgbox.hide()
-            self.imgtrans_pipeline_finished.emit()
-    
-    def on_imgtrans_thread_stopped(self):
-        """Pipeline cancelled/stopped: close progress dialog safely."""
-        self.progress_msgbox.hide()
+    def _start_pending_modules(self):
+        if self.pipeline_busy or self.imgtrans_thread.isRunning():
+            return
+        for thread, (setter, name) in list(self._pending_module_changes.items()):
+            if not thread.isRunning():
+                del self._pending_module_changes[thread]
+                setter(name)
 
     def setTranslator(self, translator: str = None):
-        if translator is None:
-            translator = cfg_module.translator
-        if self.translate_thread.isRunning():
-            LOGGER.warning('Terminating a running translation thread.')
-            self.translate_thread.terminate()
-        self.translate_thread.setTranslator(translator)
+        if not self.pipeline_busy and self.translate_thread.isRunning():
+            self.translate_thread.requestStop()
+        self._queue_module_change(self.translate_thread, self.translate_thread.setTranslator,
+                                  cfg_module.translator if translator is None else translator)
 
     def setInpainter(self, inpainter: str = None):
-        
-        if self.block_set_inpainter:
-            return
-        
-        if inpainter is None:
-            inpainter =cfg_module.inpainter
-        
-        if self.inpaint_thread.isRunning():
-            self.block_set_inpainter = True
-            create_info_dialog(self.tr('Set Inpainter...'), modal=True, signal_slot_map_list=[{'signal': self.inpaint_th_finished, 'slot': 'done'}])
-            self.check_inpaint_fin_timer.start(300)
-            return
-
-        self.inpaint_thread.setInpainter(inpainter)
+        self._queue_module_change(self.inpaint_thread, self.inpaint_thread.setInpainter,
+                                  cfg_module.inpainter if inpainter is None else inpainter)
 
     def setTextDetector(self, textdetector: str = None):
-        if textdetector is None:
-            textdetector = cfg_module.textdetector
-        if self.textdetect_thread.isRunning():
-            LOGGER.warning('Terminating a running text detection thread.')
-            self.textdetect_thread.terminate()
-        self.textdetect_thread.setTextDetector(textdetector)
+        self._queue_module_change(self.textdetect_thread, self.textdetect_thread.setTextDetector,
+                                  cfg_module.textdetector if textdetector is None else textdetector)
 
     def setOCR(self, ocr: str = None):
-        if ocr is None:
-            ocr = cfg_module.ocr
-        if self.ocr_thread.isRunning():
-            LOGGER.warning('Terminating a running OCR thread.')
-            self.ocr_thread.terminate()
-        self.ocr_thread.setOCR(ocr)
+        self._queue_module_change(self.ocr_thread, self.ocr_thread.setOCR,
+                                  cfg_module.ocr if ocr is None else ocr)
 
-    def on_finish_translate_page(self, page_key: str):
-        self.finish_translate_page.emit(page_key)
-    
+    def on_finish_translate_page(self, page_key: str, stop_event: Event):
+        if stop_event is self.translate_thread.stop_event and not stop_event.is_set():
+            self.finish_translate_page.emit(page_key)
+
     def on_finish_inpaint(self, inpaint_dict: dict):
         if self.run_canvas_inpaint:
             self.canvas_inpaint_finished.emit(inpaint_dict)
@@ -1108,21 +954,25 @@ class ModuleManager(QObject):
         if self.translator is not None:
             self.updateModuleSetupParam(self.translator, param_key, param_content)
             cfg_module.translator_params[self.translator.name] = self.translator.params
+            save_config()  # module params live in dicts, so persist explicitly
 
     def on_inpainterparam_edited(self, param_key: str, param_content: dict):
         if self.inpainter is not None:
             self.updateModuleSetupParam(self.inpainter, param_key, param_content)
             cfg_module.inpainter_params[self.inpainter.name] = self.inpainter.params
+            save_config()
 
     def on_textdetectorparam_edited(self, param_key: str, param_content: dict):
         if self.textdetector is not None:
             self.updateModuleSetupParam(self.textdetector, param_key, param_content)
             cfg_module.textdetector_params[self.textdetector.name] = self.textdetector.params
+            save_config()
 
     def on_ocrparam_edited(self, param_key: str, param_content: dict):
         if self.ocr is not None:
             self.updateModuleSetupParam(self.ocr, param_key, param_content)
             cfg_module.ocr_params[self.ocr.name] = self.ocr.params
+            save_config()
 
     def updateModuleSetupParam(self, 
                                module: Union[InpainterBase, BaseTranslator],

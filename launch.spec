@@ -1,7 +1,5 @@
 # 导入模块
 import os
-import sys
-from PyInstaller.utils.hooks import collect_data_files
 import subprocess
 
 # 获取提交哈希值
@@ -12,22 +10,32 @@ version = "1.4.0.dev." + commit_hash
 
 block_cipher = None
 
+bundled_data = {
+    'config': ('stylesheet.css', 'themes.json'),
+    'data': ('pkusegscores.json',),
+    'data/libs': ('macos_libpatchmatch_inpaint.dylib', 'macos_libopencv_world.4.8.0.dylib'),
+    'data/models': (
+        'aot_inpainter.ckpt', 'comictextdetector.pt', 'comictextdetector.pt.onnx',
+        'lama_large_512px.ckpt', 'lama_mpe.ckpt', 'mit32px_ocr.ckpt',
+        'mit48pxctc_ocr.ckpt', 'ocr_ar_48px.ckpt',
+    ),
+    'data/models/manga-ocr-base': (
+        'config.json', 'preprocessor_config.json', 'pytorch_model.bin',
+        'special_tokens_map.json', 'tokenizer_config.json', 'vocab.txt',
+    ),
+    'data/models/pkuseg/postag': ('features.pkl', 'weights.npz'),
+    'data/models/pkuseg/spacy_ontonotes': ('features.msgpack', 'weights.npz'),
+    'data/models/YuzuMarker.FontDetection': ('name=4x-epoch=18-step=368676.ckpt',),
+}
+
 a = Analysis([
         'launch.py',
         ],
-    pathex=[
-        './scripts',
-        ],
+    pathex=[],
     binaries=[],
     datas=[
-        ('.btrans_cache', './.btrans_cache'),
-        ('config', './config'),
-        ('data', './data'),
-        ('doc', './doc'),
-        ('fonts', './fonts'),
         ('icons', './icons'),
         ('modules', './modules'),
-        ('scripts', './scripts'),
         ('translate', './translate'),
         ('ui', './ui'),
         ('utils', './utils'),
@@ -35,7 +43,9 @@ a = Analysis([
         ('venv/lib/python3.12/site-packages/torchvision', './torchvision'),
         ('venv/lib/python3.12/site-packages/translators', './translators'),
         ('venv/lib/python3.12/site-packages/cryptography', './cryptography'),
-        ],
+        ] + [(os.path.join(directory, name), directory)
+             for directory, names in bundled_data.items()
+             for name in names if os.path.isfile(os.path.join(directory, name))],
     hiddenimports=[
         'PyQt6',
         'numpy',

@@ -1,10 +1,11 @@
 import os
-import sys
 import time
 import json
 import datetime
+import math
 import threading
-from typing import Dict, List, Optional, Tuple, Any
+from email.utils import parsedate_to_datetime
+from typing import Dict, List, Optional, Any
 
 try:
     import zoneinfo
@@ -19,54 +20,24 @@ CACHE_DIR = os.path.join(ROOT_DIR, "cache")
 QUOTA_STATE_FILE = os.path.join(CACHE_DIR, "quota_state.json")
 RESUME_STATE_FILE = os.path.join(CACHE_DIR, "translation_resume_state.json")
 
-# Google AI Studio Free Tier Quota Definitions
-# Reference limits based on real measured AI Studio Free Tier specifications
+# Conservative local pacing. The API supplies the actual project limits.
 DEFAULT_QUOTA_PROFILES = {
-    # 1. HIGH-INTELLIGENCE FLASH GROUP (Top Priority - Scanlation Quality & Nuance):
-    "gemini-3.8-flash": {
-        "rpm": 5,
-        "tpm": 250000,
-        "rpd": 20,
-        "tier": "primary",
-        "context_window": 1048576,
-        "daily_budget": 20,
-    },
-    "gemini-3.6-flash": {
-        "rpm": 5,
-        "tpm": 250000,
-        "rpd": 20,
-        "tier": "primary",
-        "context_window": 1048576,
-        "daily_budget": 20,
-    },
-    # 2. HIGH-CAPACITY FALLBACK GROUP (Reserve - High RPD Flash Lite):
-    "gemini-3.5-flash-lite": {
-        "rpm": 15,
-        "tpm": 250000,
-        "rpd": 500,
-        "tier": "reserve",
-        "context_window": 1048576,
-        "daily_budget": 500,
-    },
+    "gemini-4-hydrogen": {"rpm": 5, "tier": "primary"},
+    "gemini-3.8-flash": {"rpm": 5, "tier": "reserve"},
+    "gemini-3.6-flash": {"rpm": 5, "tier": "reserve"},
+    "gemini-3.5-flash-lite": {"rpm": 10, "tier": "reserve"},
+    "gemini-3.1-flash-lite": {"rpm": 10, "tier": "optional"},
+    "gemini-3.5-flash": {"rpm": 5, "tier": "optional"},
 }
-
-# Explicitly Blacklisted / Removed models
 BLACKLISTED_MODELS = {
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
-    "gemini-3-flash-preview",
-    "gemini-3.1-pro-preview",
-    "gemini-2.5-pro",
-    "gemini-3.1-pro",
-    "gemini-2-flash",
-    "gemini-2-flash-lite",
-    "gemini-pro",
-    "gemini-1.5-pro",
-    "gemini-2.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash",
-    "gemini-2.5-flash",
+    "gemini-3.7-flash", "gemini-3-flash-preview", "gemini-3.1-pro-preview",
+    "gemini-2.5-pro", "gemini-3.1-pro", "gemini-2-flash", "gemini-2-flash-lite",
+    "gemini-pro", "gemini-1.5-pro", "gemini-2.5-flash-lite", "gemini-3-flash", "gemini-2.5-flash",
 }
+GEMINI_PROVIDERS = ("Google", "Gemini Proxy")
+GEMINI_MODELS = tuple(DEFAULT_QUOTA_PROFILES)
+GEMINI_FALLBACK_MODELS = tuple(model for model in GEMINI_MODELS if DEFAULT_QUOTA_PROFILES[model]["tier"] != "optional")
+
 
 class QuotaTracker:
     """
@@ -93,6 +64,7 @@ class QuotaTracker:
         self.profiles = dict(DEFAULT_QUOTA_PROFILES)
         self.usage_today: Dict[str, int] = {}
         self.exhausted_today: Dict[str, bool] = {}
+        self.cooldown_until: Dict[str, float] = {}
         self.last_request_time: Dict[str, float] = {}
         self.current_pt_date = self._get_current_pt_date()
         self._load_state()
@@ -112,37 +84,29 @@ class QuotaTracker:
 
     def _normalize_model_name(self, model: str) -> str:
         if not model:
-            return "gemini-3.8-flash"
+            return GEMINI_MODELS[0]
         m = model.strip()
         if ": " in m:
             m = m.split(": ", 1)[1]
         if m.startswith("models/"):
             m = m[7:]
-        # Normalize preview suffixes
-        if m.endswith("-preview"):
-            m = m[:-8]
         return m
 
     def _load_state(self):
         """Load persistent quota usage state from cache/quota_state.json."""
         with self._mutex:
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            if os.path.exists(QUOTA_STATE_FILE):
-                try:
-                    with open(QUOTA_STATE_FILE, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    saved_date = data.get("date", "")
-                    if saved_date == self.current_pt_date:
-                        self.usage_today = data.get("usage_today", {})
-                        self.exhausted_today = data.get("exhausted_today", {})
-                    else:
-                        # Expired date, start fresh
-                        self.usage_today = {}
-                        self.exhausted_today = {}
-                except Exception:
-                    self.usage_today = {}
-                    self.exhausted_today = {}
-            self._save_state()
+            try:
+                with open(QUOTA_STATE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                return
+            if isinstance(data, dict) and data.get("date") == self.current_pt_date:
+                usage = data.get("usage_today")
+                if isinstance(usage, dict):
+                    self.usage_today = {name: count for name, count in usage.items() if type(count) is int and count >= 0}
+                exhausted = data.get("daily_exhausted_models")
+                if isinstance(exhausted, dict):
+                    self.exhausted_today = {name: True for name, value in exhausted.items() if value is True}
 
     def _save_state(self):
         """Persist state to cache/quota_state.json."""
@@ -154,14 +118,14 @@ class QuotaTracker:
                     "updated_at": datetime.datetime.now().isoformat(),
                     "reset_time_pt": "00:00 US Pacific Time",
                     "usage_today": self.usage_today,
-                    "exhausted_today": self.exhausted_today,
+                    "daily_exhausted_models": self.exhausted_today,
                     "model_profiles": {
                         k: {
                             "rpm": v["rpm"],
-                            "rpd": v["rpd"],
+                            "rpd": v.get("rpd"),
                             "tier": v["tier"],
                             "used_today": self.usage_today.get(k, 0),
-                            "remaining_today": max(0, v["rpd"] - self.usage_today.get(k, 0)),
+                            "remaining_today": self.get_remaining_rpd(k),
                             "is_exhausted": self.is_rpd_exhausted(k)
                         }
                         for k, v in self.profiles.items()
@@ -175,122 +139,113 @@ class QuotaTracker:
                 pass
 
     def is_blacklisted(self, model: str) -> bool:
-        norm = self._normalize_model_name(model)
-        return norm in BLACKLISTED_MODELS
+        return self._normalize_model_name(model) in BLACKLISTED_MODELS
 
-    def get_remaining_rpd(self, model: str) -> int:
-        """Returns remaining daily requests for the given model."""
+    def get_remaining_rpd(self, model: str) -> Optional[int]:
         with self._mutex:
             self._check_and_reset_daily()
-            norm = self._normalize_model_name(model)
-            if norm in BLACKLISTED_MODELS:
+            name = self._normalize_model_name(model)
+            if self.is_blacklisted(name) or self.exhausted_today.get(name):
                 return 0
-            profile = self.profiles.get(norm)
-            if not profile:
-                return 0
-            if self.exhausted_today.get(norm, False):
-                return 0
-            used = self.usage_today.get(norm, 0)
-            budget = min(profile["rpd"], profile.get("daily_budget", profile["rpd"]))
-            return max(0, budget - used)
+            limit = self.profiles.get(name, {}).get("rpd")
+            return None if limit is None else max(0, limit - self.usage_today.get(name, 0))
 
     def is_rpd_exhausted(self, model: str) -> bool:
-        """Checks if a model has exhausted its daily RPD quota or hit a 429 quota error today."""
+        return self.get_remaining_rpd(model) == 0
+
+    def record_429_exhaustion(self, model: str, reason: str = "Daily quota exceeded"):
         with self._mutex:
             self._check_and_reset_daily()
-            norm = self._normalize_model_name(model)
-            if norm in BLACKLISTED_MODELS:
-                return True
-            if self.exhausted_today.get(norm, False):
-                return True
-            return self.get_remaining_rpd(norm) <= 0
-
-    def record_429_exhaustion(self, model: str, reason: str = "429 Quota Exceeded"):
-        """Mark model as exhausted for the remainder of the day."""
-        with self._mutex:
-            norm = self._normalize_model_name(model)
-            self.exhausted_today[norm] = True
+            self.exhausted_today[self._normalize_model_name(model)] = True
             self._save_state()
 
-    def get_required_rpm_throttle(self, model: str) -> float:
-        """
-        Calculate seconds to sleep to respect RPM limit:
-        interval = (60.0 / RPM) * safety_margin (1.05)
-        """
-        with self._mutex:
-            norm = self._normalize_model_name(model)
-            profile = self.profiles.get(norm, {"rpm": 10})
-            rpm = max(1, profile.get("rpm", 10))
-            min_interval = (60.0 / rpm) * 1.05  # 5% safety margin
-            
-            last_time = self.last_request_time.get(norm, 0.0)
-            elapsed = time.time() - last_time
-            if elapsed < min_interval:
-                return min_interval - elapsed
-            return 0.0
-
-    def wait_for_rpm_slot(self, model: str) -> float:
-        """Proactively sleeps if needed to respect the model's RPM constraint and reserves the slot."""
-        throttle_sec = self.get_required_rpm_throttle(model)
-        if throttle_sec > 0.05:
-            time.sleep(throttle_sec)
-        with self._mutex:
-            norm = self._normalize_model_name(model)
-            self.last_request_time[norm] = time.time()
-        return throttle_sec
-
-    def record_call(self, model: str, tokens: int = 0):
-        """Record an API request to the model, updating usage count and timestamps."""
-        with self._mutex:
-            self._check_and_reset_daily()
-            norm = self._normalize_model_name(model)
-            self.usage_today[norm] = self.usage_today.get(norm, 0) + 1
-            self.last_request_time[norm] = time.time()
-            self._save_state()
-
-    def get_candidate_models(self, preferred_model: Optional[str] = None, estimated_tokens: int = 0) -> List[str]:
-        """
-        Constructs an ordered list of viable models following the User-Specified Priority:
-        1. gemini-3.8-flash (Primary / Top Quality)
-        2. gemini-3.6-flash
-        3. gemini-3.5-flash-lite (High-RPD fallback)
-        Excludes all removed/blacklisted models.
-        """
-        with self._mutex:
-            self._check_and_reset_daily()
-            ordered_priority = [
-                "gemini-3.8-flash",
-                "gemini-3.6-flash",
-                "gemini-3.5-flash-lite",
+    def record_model_error(self, model: str, error: Exception) -> bool:
+        """Return whether a model-specific failure should trigger immediate fallback."""
+        status = getattr(error, "status_code", None)
+        name = self._normalize_model_name(model)
+        if status == 429:
+            body = getattr(error, "body", None)
+            if isinstance(body, list):
+                body = body[0] if body else None
+            if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                body = body["error"]
+            raw_details = body.get("details") if isinstance(body, dict) else None
+            details = [d for d in raw_details if isinstance(d, dict)] if isinstance(raw_details, list) else []
+            violations = [
+                v for detail in details if isinstance(detail.get("violations"), list)
+                for v in detail["violations"] if isinstance(v, dict)
             ]
-            candidates = []
+            if any("perday" in (str(v.get("quotaId", "")) + str(v.get("quotaMetric", ""))).lower()
+                   or str(v.get("quotaValue")) == "0" for v in violations):
+                self.record_429_exhaustion(name)
+                return True
+            headers = getattr(getattr(error, "response", None), "headers", None) or {}
+            retry_after = headers.get("retry-after") or headers.get("Retry-After")
+            delay = 60.0
+            for hint in (retry_after, *(d.get("retryDelay") for d in details)):
+                if not isinstance(hint, str):
+                    continue
+                try:
+                    seconds = float(hint.removesuffix("s"))
+                except ValueError:
+                    try:
+                        seconds = parsedate_to_datetime(hint).timestamp() - time.time()
+                    except (OverflowError, TypeError, ValueError):
+                        continue
+                if math.isfinite(seconds):
+                    delay = max(1.0, seconds)
+                    break
+        elif status == 404:
+            delay = 3600.0
+        elif status in (408, 500, 502, 503, 504) or isinstance(error, TimeoutError) or type(error).__name__ == "APITimeoutError":
+            delay = 30.0
+        else:
+            return False
+        with self._mutex:
+            self.cooldown_until[name] = max(self.cooldown_until.get(name, 0), time.monotonic() + delay)
+        return True
 
-            # If user explicitly preferred a specific viable model, prioritize it first
-            norm_pref = self._normalize_model_name(preferred_model) if preferred_model else None
-            if norm_pref and norm_pref in ordered_priority and not self.is_rpd_exhausted(norm_pref):
-                candidates.append(norm_pref)
+    def wait_for_rpm_slot(self, model: str, min_interval: float = 0, max_rpm: int = 0) -> float:
+        with self._mutex:
+            name = self._normalize_model_name(model)
+            rpm = self.profiles.get(name, {}).get("rpm", 10)
+            if max_rpm > 0:
+                rpm = min(rpm, max_rpm)
+            now = time.monotonic()
+            start = max(now, self.last_request_time.get(name, now))
+            self.last_request_time[name] = start + max(60.0 / rpm, min_interval)
+        wait = start - now
+        if wait > 0:
+            time.sleep(wait)
+        return wait
 
-            for m in ordered_priority:
-                if m not in candidates and not self.is_rpd_exhausted(m):
-                    candidates.append(m)
+    def record_call(self, model: str):
+        with self._mutex:
+            self._check_and_reset_daily()
+            name = self._normalize_model_name(model)
+            self.usage_today[name] = self.usage_today.get(name, 0) + 1
+            self._save_state()
 
-            return candidates
+    def get_candidate_models(self, preferred_model: Optional[str] = None, *, allow_custom: bool = False) -> List[str]:
+        with self._mutex:
+            models = list(GEMINI_FALLBACK_MODELS)
+            if preferred_model:
+                preferred = self._normalize_model_name(preferred_model)
+                if preferred in self.profiles or (allow_custom and preferred and not self.is_blacklisted(preferred)):
+                    models = [preferred] + [m for m in models if m != preferred]
+            now = time.monotonic()
+            return [m for m in models if not self.is_rpd_exhausted(m) and self.cooldown_until.get(m, 0) <= now]
 
     def are_all_quotas_exhausted(self) -> bool:
-        """Check if all available models (both Tier 1 and Tier 2) have 0 remaining requests today."""
         with self._mutex:
-            self._check_and_reset_daily()
-            for m in self.profiles.keys():
-                if not self.is_rpd_exhausted(m):
-                    return False
-            return True
+            return all(self.is_rpd_exhausted(m) for m in GEMINI_FALLBACK_MODELS)
 
     def get_reset_timing_info(self) -> str:
         """Returns human-readable explanation of when quotas will reset."""
         now_pt = datetime.datetime.now(PT_TZ)
         tomorrow_pt = (now_pt + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         diff_hours = (tomorrow_pt - now_pt).total_seconds() / 3600.0
-        return f"00:00 Pacific Time (~{diff_hours:.1f} giờ nữa / 08:00 UTC)"
+        return f"00:00 Pacific Time (~{diff_hours:.1f} giờ nữa)"
 
     def save_resume_state(self, chapter_info: Dict[str, Any], completed_sub_batches: int, total_sub_batches: int, results: Dict[int, Any]) -> str:
         """Save clean checkpoint resume state when quotas are exhausted."""

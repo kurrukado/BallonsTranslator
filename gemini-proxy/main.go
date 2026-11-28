@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -21,7 +27,6 @@ type Config struct {
 	Port         string
 	GeminiAPIKey string
 	DelayBetween time.Duration
-	MaxRetries   int
 	BaseURL      string
 }
 
@@ -29,15 +34,23 @@ var config = Config{
 	Port:         "8080",
 	GeminiAPIKey: "",
 	DelayBetween: 4 * time.Second,
-	MaxRetries:   3,
 	BaseURL:      "https://generativelanguage.googleapis.com/v1beta/openai",
 }
 
+const tokenHeader = "X-Balloons-Proxy-Token"
+
+var configMu sync.RWMutex
+var managedToken string
+var dashboardToken = rand.Text()
+var managedKeys = make(map[string]string)
+var managedKeyVersion int
+
+var transport = http.DefaultTransport.(*http.Transport).Clone()
 var httpClient = &http.Client{
-	Timeout: 180 * time.Second,
-	Transport: &http.Transport{
-		MaxIdleConns:    10,
-		IdleConnTimeout: 90 * time.Second,
+	Timeout:   45 * time.Second,
+	Transport: transport,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	},
 }
 
@@ -136,7 +149,8 @@ func (h *RequestHistory) GetAll() []*RequestRecord {
 	// Return reversed (newest first)
 	out := make([]*RequestRecord, len(h.records))
 	for i, r := range h.records {
-		out[len(h.records)-1-i] = r
+		entry := *r
+		out[len(h.records)-1-i] = &entry
 	}
 	return out
 }
@@ -144,16 +158,6 @@ func (h *RequestHistory) GetAll() []*RequestRecord {
 // ============================================================================
 // Request Queue
 // ============================================================================
-
-type QueueItem struct {
-	ID       int
-	Method   string
-	Path     string
-	Headers  http.Header
-	Body     []byte
-	Model    string
-	Response chan *QueueResponse
-}
 
 type QueueResponse struct {
 	StatusCode int
@@ -164,7 +168,8 @@ type QueueResponse struct {
 
 type RequestQueue struct {
 	mu             sync.Mutex
-	queue          chan *QueueItem
+	pending        chan struct{}
+	forwardSlot    chan struct{}
 	counter        int
 	processed      int
 	failed         int
@@ -172,105 +177,120 @@ type RequestQueue struct {
 	currentRequest string
 }
 
-var reqQueue = &RequestQueue{queue: make(chan *QueueItem, 500)}
+// ponytail: serialize upstream requests to preserve pacing. Several upstream
+// slots would need a rate limiter to coordinate request starts.
+var reqQueue = &RequestQueue{pending: make(chan struct{}, 8), forwardSlot: make(chan struct{}, 1)}
 
-func (q *RequestQueue) Enqueue(item *QueueItem) {
+func (q *RequestQueue) process(r *http.Request, body []byte, model string) *QueueResponse {
 	q.mu.Lock()
 	q.counter++
-	item.ID = q.counter
+	id := q.counter
 	q.mu.Unlock()
 
-	history.Add(&RequestRecord{ID: item.ID, Model: item.Model, Status: "queued", ReceivedAt: time.Now().Format(time.RFC3339)})
-	broadcaster.Send("QUEUE", fmt.Sprintf("#%d enqueued | model=%s | pending ~%d", item.ID, item.Model, len(q.queue)+1), "queue")
-	q.queue <- item
-}
+	history.Add(&RequestRecord{ID: id, Model: model, Status: "queued", ReceivedAt: time.Now().Format(time.RFC3339)})
+	broadcaster.Send("QUEUE", fmt.Sprintf("#%d enqueued | model=%s | active ~%d", id, model, len(q.pending)), "queue")
+	ctx := r.Context()
+	start := time.Now()
+	select {
+	case <-ctx.Done():
+		history.Update(id, "cancelled", 0, "", time.Since(start).Round(time.Millisecond).String())
+		return nil
+	case q.forwardSlot <- struct{}{}:
+		defer func() { <-q.forwardSlot }()
+	}
 
-func (q *RequestQueue) StartWorker() {
-	go func() {
-		for item := range q.queue {
-			start := time.Now()
-
-			q.mu.Lock()
-			q.currentRequest = fmt.Sprintf("#%d", item.ID)
-			elapsed := time.Since(q.lastReq)
-			q.mu.Unlock()
-
-			history.Update(item.ID, "processing", 0, "rate limit check", "")
-
-			if elapsed < config.DelayBetween {
-				wait := config.DelayBetween - elapsed
-				broadcaster.Send("QUEUE", fmt.Sprintf("#%d waiting %.1fs (rate limit)", item.ID, wait.Seconds()), "wait")
-				time.Sleep(wait)
-			}
-
-			broadcaster.Send("PROXY", fmt.Sprintf("#%d forwarding to Gemini | model=%s", item.ID, item.Model), "proxy")
-			history.Update(item.ID, "processing", 0, "forwarding to Gemini...", "")
-			resp := q.forwardRequest(item)
-
-			q.mu.Lock()
-			q.lastReq = time.Now()
-			q.mu.Unlock()
-
-			if resp.StatusCode == 429 {
-				broadcaster.Send("ERROR", fmt.Sprintf("#%d got 429 RATE LIMITED - fast forwarding to client", item.ID), "error")
-			}
-
-			dur := time.Since(start)
-			q.mu.Lock()
-			q.currentRequest = ""
-			if resp.Error != nil || resp.StatusCode >= 400 {
-				q.failed++
-				detail := fmt.Sprintf("status=%d", resp.StatusCode)
-				if resp.Error != nil {
-					detail = resp.Error.Error()
-				}
-				history.Update(item.ID, "error", resp.StatusCode, detail, dur.Round(time.Millisecond).String())
-				broadcaster.Send("ERROR", fmt.Sprintf("#%d failed | %s | %s", item.ID, detail, dur.Round(time.Millisecond)), "error")
-			} else {
-				q.processed++
-				history.Update(item.ID, "ok", resp.StatusCode, fmt.Sprintf("%d bytes", len(resp.Body)), dur.Round(time.Millisecond).String())
-				broadcaster.Send("PROXY", fmt.Sprintf("#%d done | %d bytes | %s", item.ID, len(resp.Body), dur.Round(time.Millisecond)), "done")
-			}
-			q.mu.Unlock()
-
-			item.Response <- resp
-		}
+	q.mu.Lock()
+	q.currentRequest = fmt.Sprintf("#%d", id)
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		q.currentRequest = ""
+		q.mu.Unlock()
 	}()
-	broadcaster.Send("QUEUE", "Worker started - sequential processing", "queue")
+
+	configMu.RLock()
+	wait := config.DelayBetween - time.Since(q.lastReq)
+	configMu.RUnlock()
+	if wait > 0 {
+		broadcaster.Send("QUEUE", fmt.Sprintf("#%d waiting %.1fs (rate limit)", id, wait.Seconds()), "wait")
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	if ctx.Err() != nil {
+		history.Update(id, "cancelled", 0, "", time.Since(start).Round(time.Millisecond).String())
+		return nil
+	}
+
+	broadcaster.Send("PROXY", fmt.Sprintf("#%d forwarding to Gemini | model=%s", id, model), "proxy")
+	history.Update(id, "processing", 0, "forwarding to Gemini...", "")
+	q.lastReq = time.Now()
+	resp := forwardRequest(r, body)
+	dur := time.Since(start).Round(time.Millisecond).String()
+	if ctx.Err() != nil {
+		history.Update(id, "cancelled", 0, "", dur)
+		return nil
+	}
+
+	tag, stage := "PROXY", "done"
+	status, detail := "ok", fmt.Sprintf("%d bytes", len(resp.Body))
+	q.mu.Lock()
+	if resp.Error != nil || resp.StatusCode >= 400 {
+		q.failed++
+		tag, stage = "ERROR", "error"
+		status, detail = "error", fmt.Sprintf("status=%d", resp.StatusCode)
+	} else {
+		q.processed++
+	}
+	q.mu.Unlock()
+	history.Update(id, status, resp.StatusCode, detail, dur)
+	broadcaster.Send(tag, fmt.Sprintf("#%d %s | %s | %s", id, status, detail, dur), stage)
+	return resp
 }
 
-func (q *RequestQueue) forwardRequest(item *QueueItem) *QueueResponse {
-	path := item.Path
-	if strings.HasPrefix(path, "/v1") {
-		path = strings.TrimPrefix(path, "/v1")
-	}
-	targetURL := config.BaseURL + path
+const maxBodySize = 8 << 20
 
-	req, err := http.NewRequest(item.Method, targetURL, bytes.NewReader(item.Body))
+func forwardRequest(r *http.Request, body []byte) *QueueResponse {
+	targetURL := config.BaseURL + strings.TrimPrefix(r.URL.RequestURI(), "/v1")
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
 	if err != nil {
-		return &QueueResponse{Error: err, StatusCode: 502}
-	}
-	for k, v := range item.Headers {
-		lk := strings.ToLower(k)
-		if lk == "host" || lk == "content-length" || lk == "authorization" {
-			continue
-		}
-		req.Header[k] = v
+		return &QueueResponse{Error: err, StatusCode: http.StatusBadGateway}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+config.GeminiAPIKey)
+	authorization := r.Header.Get("Authorization")
+	configMu.RLock()
+	if managedToken != "" && authorization != "Bearer gemini-proxy-key" {
+		key := managedKeys[strings.TrimPrefix(authorization, "Bearer ")]
+		authorization = "Bearer " + key
+	} else if authorization == "" || authorization == "Bearer gemini-proxy-key" || config.GeminiAPIKey != "" {
+		authorization = "Bearer " + config.GeminiAPIKey
+	}
+	configMu.RUnlock()
+	if authorization == "" || authorization == "Bearer " {
+		return &QueueResponse{
+			StatusCode: http.StatusUnauthorized,
+			Headers:    http.Header{"Content-Type": {"application/json"}},
+			Body:       []byte(`{"error":{"message":"Gemini API key is missing"}}`),
+		}
+	}
+	req.Header.Set("Authorization", authorization)
 
-	client := httpClient
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return &QueueResponse{Error: err, StatusCode: 502}
+		return &QueueResponse{Error: err, StatusCode: http.StatusBadGateway}
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBodySize+1))
 	if err != nil {
-		return &QueueResponse{Error: err, StatusCode: 502}
+		return &QueueResponse{Error: err, StatusCode: http.StatusBadGateway}
 	}
-	return &QueueResponse{StatusCode: resp.StatusCode, Headers: resp.Header, Body: body}
+	if len(responseBody) > maxBodySize {
+		return &QueueResponse{Error: errors.New("Gemini response is too large"), StatusCode: http.StatusBadGateway}
+	}
+	return &QueueResponse{StatusCode: resp.StatusCode, Headers: resp.Header, Body: responseBody}
 }
 
 // ============================================================================
@@ -308,101 +328,128 @@ func sanitizeRequestBody(body []byte) ([]byte, string) {
 // ============================================================================
 
 func proxyHandler(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "Failed to read body", http.StatusBadRequest)
+	select {
+	case reqQueue.pending <- struct{}{}:
+		defer func() { <-reqQueue.pending }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "Gemini proxy queue is full", http.StatusServiceUnavailable)
 		return
 	}
 	defer r.Body.Close()
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "Request body is too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Failed to read body", http.StatusBadRequest)
+		}
+		return
+	}
 
 	broadcaster.Send("RECV", fmt.Sprintf("%s %s | %d bytes", r.Method, r.URL.Path, len(body)), "recv")
 	body, model := sanitizeRequestBody(body)
-
-	ch := make(chan *QueueResponse, 1)
-	item := &QueueItem{Method: r.Method, Path: r.URL.Path, Headers: r.Header, Body: body, Model: model, Response: ch}
-	reqQueue.Enqueue(item)
-	resp := <-ch
-
-	if resp.Error != nil {
-		http.Error(w, fmt.Sprintf(`{"error":{"message":"proxy: %v"}}`, resp.Error), http.StatusBadGateway)
+	resp := reqQueue.process(r, body, model)
+	if resp == nil {
 		return
 	}
-	for k, v := range resp.Headers {
-		for _, vv := range v {
-			w.Header().Add(k, vv)
+	if resp.Error != nil {
+		http.Error(w, "Gemini upstream request failed", resp.StatusCode)
+		return
+	}
+	for _, header := range []string{"Content-Type", "Content-Encoding", "Retry-After", "X-Request-Id"} {
+		if value := resp.Headers.Get(header); value != "" {
+			w.Header().Set(header, value)
 		}
 	}
-	setCORS(w)
 	w.WriteHeader(resp.StatusCode)
 	w.Write(resp.Body)
 }
 
 func modelsHandler(w http.ResponseWriter, r *http.Request) {
+	models := []map[string]string{}
+	for _, model := range []string{"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"} {
+		models = append(models, map[string]string{"id": model, "object": "model", "owned_by": "google"})
+	}
 	w.Header().Set("Content-Type", "application/json")
-	setCORS(w)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"object": "list",
-			// Gemini 3.x family (free tier)
-			{"id": "gemini-3.8-flash", "object": "model", "owned_by": "google"},
-			{"id": "gemini-3.6-flash", "object": "model", "owned_by": "google"},
-			{"id": "gemini-3.5-flash-lite", "object": "model", "owned_by": "google"},
-			// Legacy models
-			{"id": "gemini-2.0-flash", "object": "model", "owned_by": "google"},
-			{"id": "gemini-1.5-flash", "object": "model", "owned_by": "google"},
-		},
-	})
+	json.NewEncoder(w).Encode(map[string]interface{}{"object": "list", "data": models})
 }
 
 func statusHandler(w http.ResponseWriter, r *http.Request) {
+	configMu.RLock()
+	delay, keySet := config.DelayBetween.Seconds(), config.GeminiAPIKey != "" || len(managedKeys) > 0
+	keyVersion := managedKeyVersion
+	configMu.RUnlock()
 	reqQueue.mu.Lock()
 	s := map[string]interface{}{
 		"status":          "running",
-		"queue_pending":   len(reqQueue.queue),
+		"queue_pending":   max(0, len(reqQueue.pending)-len(reqQueue.forwardSlot)),
 		"total_received":  reqQueue.counter,
 		"processed":       reqQueue.processed,
 		"failed":          reqQueue.failed,
-		"delay_seconds":   config.DelayBetween.Seconds(),
-		"api_key_set":     config.GeminiAPIKey != "",
+		"delay_seconds":   delay,
+		"api_key_set":     keySet,
 		"current_request": reqQueue.currentRequest,
 	}
 	reqQueue.mu.Unlock()
+	if managedToken != "" {
+		s["instance"] = fmt.Sprintf("%x", sha256.Sum256([]byte(managedToken)))
+		s["key_version"] = keyVersion
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	setCORS(w)
 	json.NewEncoder(w).Encode(s)
 }
 
 func historyHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	setCORS(w)
 	json.NewEncoder(w).Encode(history.GetAll())
 }
 
+func matchesToken(got, want string) bool {
+	return want != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
 func configHandler(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method == "POST" {
-		var u map[string]interface{}
-		json.NewDecoder(r.Body).Decode(&u)
-		if v, ok := u["delay_seconds"].(float64); ok {
-			config.DelayBetween = time.Duration(v * float64(time.Second))
-			broadcaster.Send("CONFIG", fmt.Sprintf("Delay → %.1fs", v), "")
+		token := r.Header.Get(tokenHeader)
+		if !matchesToken(token, managedToken) && !matchesToken(token, dashboardToken) {
+			http.Error(w, "Proxy authorization required", http.StatusUnauthorized)
+			return
 		}
-		if v, ok := u["max_retries"].(float64); ok {
-			config.MaxRetries = int(v)
+		var update struct {
+			DelaySeconds *float64 `json:"delay_seconds"`
+			APIKey       string   `json:"api_key"`
 		}
-		if v, ok := u["api_key"].(string); ok && v != "" {
-			config.GeminiAPIKey = v
-			broadcaster.Send("CONFIG", "API key updated", "")
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&update); err != nil {
+			http.Error(w, "Invalid proxy configuration", http.StatusBadRequest)
+			return
 		}
-		w.Header().Set("Content-Type", "application/json")
+		if update.DelaySeconds != nil && (*update.DelaySeconds < 0 || *update.DelaySeconds > 60) {
+			http.Error(w, "Delay must be between 0 and 60 seconds", http.StatusBadRequest)
+			return
+		}
+		configMu.Lock()
+		if update.DelaySeconds != nil {
+			config.DelayBetween = time.Duration(*update.DelaySeconds * float64(time.Second))
+		}
+		if update.APIKey != "" {
+			config.GeminiAPIKey = update.APIKey
+		}
+		configMu.Unlock()
 		json.NewEncoder(w).Encode(map[string]string{"status": "updated"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"delay_seconds": config.DelayBetween.Seconds(),
-		"max_retries":   config.MaxRetries,
-		"api_key_set":   config.GeminiAPIKey != "",
-	})
+	if r.Method != "GET" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	configMu.RLock()
+	delay, keySet := config.DelayBetween.Seconds(), config.GeminiAPIKey != ""
+	configMu.RUnlock()
+	json.NewEncoder(w).Encode(map[string]interface{}{"delay_seconds": delay, "api_key_set": keySet})
 }
 
 // SSE endpoint for real-time logs
@@ -415,10 +462,10 @@ func logsStreamHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	setCORS(w)
 
 	ch := broadcaster.Subscribe()
 	defer broadcaster.Unsubscribe(ch)
+	flusher.Flush()
 
 	ctx := r.Context()
 	for {
@@ -433,27 +480,27 @@ func logsStreamHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func setCORS(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "*")
-}
-
-func corsMiddleware(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w)
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(http.StatusOK)
+func localOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != net.JoinHostPort("127.0.0.1", config.Port) && r.Host != net.JoinHostPort("localhost", config.Port) {
+			http.Error(w, "Loopback host required", http.StatusForbidden)
 			return
 		}
-		next(w, r)
-	}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Cross-origin access is disabled", http.StatusForbidden)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/") && managedToken != "" && !matchesToken(r.Header.Get(tokenHeader), managedToken) {
+			http.Error(w, "Proxy authorization required", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
-// Dashboard serves the HTML file
 func dashboardHandler(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/v1") {
-		proxyHandler(w, r)
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
 		return
 	}
 	data, err := os.ReadFile("dashboard.html")
@@ -461,19 +508,17 @@ func dashboardHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Dashboard file not found", http.StatusInternalServerError)
 		return
 	}
-	html := strings.ReplaceAll(string(data), "{{PORT}}", config.Port)
+	html := strings.NewReplacer("{{PORT}}", config.Port, "{{DASHBOARD_TOKEN}}", dashboardToken).Replace(string(data))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
 	w.Write([]byte(html))
 }
 
-// ============================================================================
-// Main
-// ============================================================================
-
 func main() {
-	if key := os.Getenv("GEMINI_API_KEY"); key != "" {
-		config.GeminiAPIKey = key
-	}
+	transport.Proxy = nil
+	managedToken = os.Getenv("BALLOONS_GEMINI_PROXY_TOKEN")
+	config.GeminiAPIKey = os.Getenv("GEMINI_API_KEY")
 	if len(os.Args) > 1 {
 		config.GeminiAPIKey = os.Args[1]
 	}
@@ -481,25 +526,50 @@ func main() {
 		config.Port = os.Args[2]
 	}
 
-	reqQueue.StartWorker()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", statusHandler)
+	mux.HandleFunc("/api/config", configHandler)
+	mux.HandleFunc("/api/history", historyHandler)
+	mux.HandleFunc("/api/logs/stream", logsStreamHandler)
+	mux.HandleFunc("/v1/models", modelsHandler)
+	mux.HandleFunc("/v1/", proxyHandler)
+	mux.HandleFunc("/", dashboardHandler)
 
-	http.HandleFunc("/api/status", corsMiddleware(statusHandler))
-	http.HandleFunc("/api/config", corsMiddleware(configHandler))
-	http.HandleFunc("/api/history", corsMiddleware(historyHandler))
-	http.HandleFunc("/api/logs/stream", logsStreamHandler)
-	http.HandleFunc("/v1/chat/completions", corsMiddleware(proxyHandler))
-	http.HandleFunc("/v1/models", corsMiddleware(modelsHandler))
-	http.HandleFunc("/v1/", corsMiddleware(proxyHandler))
-	http.HandleFunc("/", dashboardHandler)
-
-	log.Println("╔═══════════════════════════════════════════════════╗")
-	log.Println("║        Gemini API Proxy - Sequential Queue        ║")
-	log.Println("╠═══════════════════════════════════════════════════╣")
-	log.Printf("║  Dashboard:  http://localhost:%s                  ║\n", config.Port)
-	log.Printf("║  Delay:      %.0fs  |  API Key: %-5v              ║\n", config.DelayBetween.Seconds(), config.GeminiAPIKey != "")
-	log.Println("╚═══════════════════════════════════════════════════╝")
-
-	if err := http.ListenAndServe(":"+config.Port, nil); err != nil {
+	server := &http.Server{
+		Handler:           localOnly(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", config.Port))
+	if err != nil {
+		log.Fatalf("Server failed: %v", err)
+	}
+	config.Port = fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
+	if managedToken != "" {
+		config.DelayBetween = 200 * time.Millisecond
+		go func() {
+			scanner := bufio.NewScanner(os.Stdin)
+			for scanner.Scan() {
+				var credential struct{ Alias, Key string }
+				if json.Unmarshal(scanner.Bytes(), &credential) != nil || credential.Alias == "" || credential.Key == "" {
+					continue
+				}
+				configMu.Lock()
+				if credential.Alias == "gemini-proxy-key" {
+					config.GeminiAPIKey = credential.Key
+				} else {
+					managedKeys[credential.Alias] = credential.Key
+				}
+				managedKeyVersion++
+				configMu.Unlock()
+			}
+			server.Close()
+			listener.Close()
+		}()
+	}
+	log.Printf("Gemini proxy ready at http://%s", listener.Addr())
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("Server failed: %v", err)
 	}
 }

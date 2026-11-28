@@ -1,9 +1,9 @@
 import re
 import time
 import json
-import random
 import hashlib
 import traceback
+from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import List, Dict, Optional, Type, Any, Union
 
@@ -19,7 +19,12 @@ openai = _LazyOpenAI()
 from pydantic import BaseModel, Field, ValidationError
 
 from .base import BaseTranslator, register_translator
-from utils.quota_tracker import QUOTA_TRACKER
+from utils.gemini_proxy_launcher import (
+    GOOGLE_ENDPOINT, PROXY_DEFAULT_ALIAS, PROXY_ENDPOINT, PROXY_TOKEN_HEADER,
+    get_gemini_proxy_credentials, get_saved_api_key,
+)
+from utils.quota_tracker import GEMINI_MODELS, GEMINI_PROVIDERS, QUOTA_TRACKER
+from utils import shared
 from .context_engine import (
     CharacterProfile,
     CharacterMemory,
@@ -87,7 +92,7 @@ class LLM_API_Translator(BaseTranslator):
         "provider": {
             "type": "selector",
             "options": ["Gemini Proxy", "Google", "OpenAI", "OpenRouter", "Ollama"],
-            "value": "Gemini Proxy",
+            "value": "Google",
             "description": "Select the LLM provider.",
         },
         "apikey": {
@@ -101,13 +106,9 @@ class LLM_API_Translator(BaseTranslator):
         },
         "model": {
             "type": "selector",
-            "options": [
-                "gemini-3.8-flash",
-                "gemini-3.6-flash",
-                "gemini-3.5-flash-lite",
-            ],
-            "value": "gemini-3.8-flash",
-            "description": "Select the Gemini model for translation (Primary: gemini-3.8-flash).",
+            "options": list(GEMINI_MODELS),
+            "value": GEMINI_MODELS[0],
+            "description": "Preferred model for page and chapter translation. Single-bubble translation follows the default chain unless overridden.",
         },
         "override model": {
             "value": "",
@@ -234,12 +235,6 @@ class LLM_API_Translator(BaseTranslator):
         self.request_count_minute = 0
         self.minute_start_time = time.time()
         self.key_usage = {}
-        self._model_last_request_time: Dict[str, float] = {}
-        self.MODEL_RPM_LIMITS: Dict[str, int] = {
-            "gemini-3.8-flash": 5,
-            "gemini-3.6-flash": 5,
-            "gemini-3.5-flash-lite": 15,
-        }
         self.client = None
         self._http_client: Optional[httpx.Client] = None
         self._cached_client: Optional[openai.OpenAI] = None
@@ -252,7 +247,7 @@ class LLM_API_Translator(BaseTranslator):
 
     def _normalize_model(self, model: str) -> str:
         if not model:
-            return "gemini-3.8-flash"
+            return GEMINI_MODELS[0]
         m = model.strip()
         if ": " in m:
             m = m.split(": ", 1)[1]
@@ -260,52 +255,34 @@ class LLM_API_Translator(BaseTranslator):
             m = m[7:]
         return m
 
-    def _initialize_client(self, api_key_to_use: str) -> bool:
+    def _initialize_client(self, api_key_to_use: str, *, direct: bool = False) -> bool:
         def _is_valid_key(k: str) -> bool:
-            return bool(k and isinstance(k, str) and k.strip() and not k.startswith("YOUR_") and not k.startswith("#"))
+            return bool(isinstance(k, str) and k.strip() and k != PROXY_DEFAULT_ALIAS and not k.startswith(("YOUR_", "#")))
 
-        if not _is_valid_key(api_key_to_use):
-            try:
-                sec_path = Path("config/secrets.json")
-                if sec_path.exists():
-                    with open(sec_path, "r", encoding="utf-8") as f:
-                        s_data = json.load(f)
-                    sec_key = (s_data.get("gemini_api_key") or s_data.get("api_key") or "").strip()
-                    if _is_valid_key(sec_key):
-                        api_key_to_use = sec_key
-            except Exception:
-                pass
-            if not _is_valid_key(api_key_to_use):
-                try:
-                    from utils.config import ProgramConfig
-                    cfg_key = ProgramConfig().get_param("translator", "apikey", "")
-                    if _is_valid_key(cfg_key):
-                        api_key_to_use = cfg_key
-                except Exception:
-                    pass
+        if self.provider in GEMINI_PROVIDERS and not _is_valid_key(api_key_to_use):
+            saved_key = get_saved_api_key()
+            if _is_valid_key(saved_key):
+                api_key_to_use = saved_key
 
         endpoint = self.endpoint
         provider = self.provider
-        is_local_proxy = provider == "Gemini Proxy" or (endpoint and ("127.0.0.1:8080" in endpoint or "localhost:8080" in endpoint))
+        own_endpoint = endpoint and endpoint.rstrip("/") in (PROXY_ENDPOINT, "http://localhost:8080/v1")
+        is_local_proxy = provider in GEMINI_PROVIDERS and (own_endpoint or (provider == "Gemini Proxy" and not endpoint))
+        proxy_token = ""
 
-        if is_local_proxy:
-            try:
-                from utils.gemini_proxy_launcher import ensure_gemini_proxy_running, sync_proxy_api_key, is_proxy_alive
-                if not is_proxy_alive():
-                    if not ensure_gemini_proxy_running():
-                        endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
-                        self.logger.info("[Gemini Proxy] Local proxy offline. Routing directly through Google AI Studio endpoint.")
-                    else:
-                        endpoint = "http://127.0.0.1:8080/v1"
-                else:
-                    endpoint = "http://127.0.0.1:8080/v1"
-                if is_proxy_alive() and _is_valid_key(api_key_to_use):
-                    sync_proxy_api_key(api_key_to_use)
-            except Exception as e:
-                endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
+        if direct:
+            endpoint = GOOGLE_ENDPOINT
+        elif is_local_proxy:
+            credentials = get_gemini_proxy_credentials(api_key_to_use if _is_valid_key(api_key_to_use) else "")
+            if credentials:
+                api_key_to_use, proxy_token = credentials
+                endpoint = PROXY_ENDPOINT
+            else:
+                endpoint = GOOGLE_ENDPOINT
+                self.logger.info("[Gemini Proxy] Bundled proxy unavailable. Using the Google AI Studio endpoint.")
         elif not endpoint:
             if provider == "Google":
-                endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
+                endpoint = GOOGLE_ENDPOINT
             elif provider == "OpenAI":
                 endpoint = "https://api.openai.com/v1"
             elif provider == "OpenRouter":
@@ -315,11 +292,11 @@ class LLM_API_Translator(BaseTranslator):
             elif provider == "Ollama":
                 endpoint = "http://127.0.0.1:11434/v1"
             else:
-                endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
+                endpoint = GOOGLE_ENDPOINT
 
         self.active_endpoint = endpoint
         proxy = self.proxy
-        current_config = (provider, endpoint, api_key_to_use, proxy)
+        current_config = (provider, endpoint, api_key_to_use, proxy, proxy_token)
 
         # Reuse existing client if configuration has not changed
         if self._cached_client is not None and self._last_client_config == current_config:
@@ -333,7 +310,9 @@ class LLM_API_Translator(BaseTranslator):
                 pass
             self._http_client = None
 
-        if proxy:
+        if proxy_token:
+            self._http_client = httpx.Client(trust_env=False)
+        elif proxy:
             try:
                 proxy_mounts = {
                     "http://": httpx.HTTPTransport(proxy=proxy),
@@ -348,18 +327,14 @@ class LLM_API_Translator(BaseTranslator):
         else:
             self._http_client = httpx.Client(timeout=httpx.Timeout(180.0, connect=10.0))
 
-        masked_key = (
-            api_key_to_use[:4] + "..." + api_key_to_use[-4:]
-            if len(api_key_to_use) > 8
-            else api_key_to_use
-        )
-        self.logger.debug(
-            f"Initializing client for {provider} with key {masked_key} at endpoint {endpoint}"
-        )
+        self.logger.debug(f"Initializing client for {provider} at endpoint {endpoint}")
+        gemini_options = {"max_retries": 0, "timeout": httpx.Timeout(45.0, connect=8.0)} if provider in GEMINI_PROVIDERS else {}
+        if proxy_token:
+            gemini_options["default_headers"] = {PROXY_TOKEN_HEADER: proxy_token}
 
         try:
             self._cached_client = openai.OpenAI(
-                api_key=api_key_to_use, base_url=endpoint, http_client=self._http_client
+                api_key=api_key_to_use, base_url=endpoint, http_client=self._http_client, **gemini_options
             )
             self._last_client_config = current_config
             self.client = self._cached_client
@@ -381,9 +356,9 @@ class LLM_API_Translator(BaseTranslator):
             return bool(k and isinstance(k, str) and k.strip() and not k.startswith("YOUR_") and not k.startswith("#"))
 
         key = self.get_param_value("apikey")
-        if not _is_valid_key(key):
+        if self.provider in GEMINI_PROVIDERS and not _is_valid_key(key):
             try:
-                sec_path = Path("config/secrets.json")
+                sec_path = Path(shared.SECRETS_PATH)
                 if sec_path.exists():
                     with open(sec_path, "r", encoding="utf-8") as f:
                         s_data = json.load(f)
@@ -402,7 +377,7 @@ class LLM_API_Translator(BaseTranslator):
             except Exception:
                 pass
             try:
-                cfg_path = Path("config/config.json")
+                cfg_path = Path(shared.CONFIG_PATH)
                 if cfg_path.exists():
                     with open(cfg_path, "r", encoding="utf-8") as f:
                         data = json.load(f)
@@ -575,21 +550,21 @@ class LLM_API_Translator(BaseTranslator):
             yield prompt, len(unique_chunk), chunk, source_to_prompt_id
 
     def _respect_model_delay(self, model_name: str):
-        """Strict Free-Tier safe rate limiting calculated dynamically per Gemini model RPM limit."""
-        now = time.time()
-        rpm = self.MODEL_RPM_LIMITS.get(model_name, self.max_rpm if self.max_rpm > 0 else 15)
-        min_interval = max(60.0 / rpm, self.global_delay)
-        
-        last_time = getattr(self, "_model_last_request_time", {}).get(model_name, 0.0)
-        time_since = now - last_time
-        if time_since < min_interval:
-            sleep_time = min_interval - time_since
-            self.logger.info(f"⏳ [Free-Tier Safety Throttle] Model '{model_name}' (Limit {rpm} RPM): Tạm dừng {sleep_time:.2f}s để bảo đảm không vượt quota...")
-            time.sleep(sleep_time)
-            
-        if not hasattr(self, "_model_last_request_time"):
-            self._model_last_request_time = {}
-        self._model_last_request_time[model_name] = time.time()
+        if self.provider in GEMINI_PROVIDERS:
+            QUOTA_TRACKER.wait_for_rpm_slot(model_name, self.global_delay, self.max_rpm)
+        else:
+            self._respect_delay()
+
+    def _retry_gemini_direct(self, error: Exception, api_key: str) -> bool:
+        if (
+            self.provider in GEMINI_PROVIDERS
+            and self.active_endpoint == PROXY_ENDPOINT
+            and isinstance(error, (openai.APIConnectionError, httpx.ConnectError))
+            and not isinstance(error, openai.APITimeoutError)
+        ):
+            self.logger.warning("Gemini proxy unavailable. Retrying the same model directly through Google.")
+            return self._initialize_client(api_key, direct=True)
+        return False
 
     def _respect_delay(self):
         current_time = time.time()
@@ -693,18 +668,9 @@ class LLM_API_Translator(BaseTranslator):
         if not self._initialize_client(current_api_key):
             raise ConnectionError("Failed to initialize API client.")
 
-        self._respect_delay()
 
-        model_name = self.override_model or self.model
-        if ": " in model_name:
-            model_name = model_name.split(": ", 1)[1]
-
-        # Map model aliases to official Google Gemini API model IDs
-        # Note: gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite are REAL model names on Google API
-        if self.provider in ["Gemini Proxy", "Google"]:
-            target_model = model_name  # Use as-is, these are real Google model names
-        else:
-            target_model = model_name
+        target_model = self._normalize_model(self.override_model or self.model)
+        managed_gemini = self.provider in GEMINI_PROVIDERS
 
         from_lang = self.lang_map.get(self.lang_source, self.lang_source)
         to_lang = self.lang_map.get(self.lang_target, self.lang_target)
@@ -751,124 +717,40 @@ class LLM_API_Translator(BaseTranslator):
             api_args["frequency_penalty"] = self.frequency_penalty
             api_args["presence_penalty"] = self.presence_penalty
 
-        completion = None
-        retry_after_sec = 60
-
-        # Fallback Chain in exact Free Tier priority order:
-        # 1. gemini-3.8-flash (Top quality / 5 RPM / 20 RPD)
-        # 2. gemini-3.6-flash (5 RPM / 20 RPD)
-        # 3. gemini-3.5-flash-lite (High-RPD fallback / 15 RPM / 500 RPD)
-        FALLBACK_CHAIN = [
-            "gemini-3.8-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash-lite",
-        ]
-
-        if self.provider in ["Gemini Proxy", "Google"]:
-            candidates = list(FALLBACK_CHAIN)
-        else:
-            candidates = [target_model]
+        candidates = (
+            QUOTA_TRACKER.get_candidate_models(target_model, allow_custom=bool(self.override_model))
+            if managed_gemini else [target_model]
+        )
+        if not candidates:
+            raise ValueError("Gemini models are cooling down or their daily quota is exhausted.")
 
         last_error = None
-        for idx, current_model in enumerate(candidates):
-            effective_model = self._normalize_model(current_model)
-            api_args["model"] = effective_model
+        completion = None
+        for current_model in candidates:
             self._respect_model_delay(current_model)
-            t0 = time.perf_counter()
-            self.logger.info(f"🌐 [Gemini #{idx+1}/{len(candidates)}] Đang gửi yêu cầu dịch đến model '{effective_model}' (Provider: {self.provider})...")
-
+            api_args["model"] = current_model
             try:
-                completion = self.client.chat.completions.create(**api_args)
-                t_elapsed = time.perf_counter() - t0
-                self.last_successful_model = effective_model
-                if idx > 0:
-                    self.logger.info(f"✓ [Fallback #{idx+1} Thành Công] Model dự phòng '{effective_model}' đã phản hồi thành công sau {t_elapsed:.2f}s!")
-                else:
-                    self.logger.info(f"⚡ [Gemini] Nhận phản hồi từ API sau {t_elapsed:.2f}s (Model: {effective_model})")
-                last_error = None
+                try:
+                    response = self.client.chat.completions.create(**api_args)
+                except Exception as error:
+                    if not self._retry_gemini_direct(error, current_api_key):
+                        raise
+                    response = self.client.chat.completions.create(**api_args)
+                if managed_gemini:
+                    QUOTA_TRACKER.record_call(current_model)
+                if not response.choices or not response.choices[0].message.content or response.choices[0].finish_reason == "length":
+                    raise ValueError("Empty or truncated translation response.")
+                completion = response
+                self.last_successful_model = current_model
                 break
-            except Exception as e:
-                err_str = str(e)
-                is_conn_error = (
-                    isinstance(e, (openai.APIConnectionError, httpx.ConnectError, httpx.NetworkError))
-                    or "Connection error" in err_str
-                    or "actively refused" in err_str
-                    or "127.0.0.1:8080" in err_str
-                )
-                if is_conn_error and "generativelanguage.googleapis.com" not in getattr(self, "active_endpoint", ""):
-                    self.logger.warning(
-                        "⚠️ [Proxy Offline] Mất kết nối tới local proxy (Connection error). Tự động chuyển toàn bộ sang Google AI Studio Direct API..."
-                    )
-                    self.endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
-                    self._cached_client = None
-                    self._initialize_client(self._get_api_key())
-                    # Retry with direct endpoint
-                    effective_model = self._normalize_model(current_model)
-                    api_args["model"] = effective_model
-                    try:
-                        completion = self.client.chat.completions.create(**api_args)
-                        self.last_successful_model = effective_model
-                        last_error = None
-                        break
-                    except Exception as e_direct:
-                        err_str = str(e_direct)
-                        e = e_direct
-
-                is_rate_limit = (
-                    isinstance(e, openai.RateLimitError)
-                    or "429" in err_str
-                    or "RESOURCE_EXHAUSTED" in err_str
-                    or "quota" in err_str.lower()
-                    or "rate_limit" in err_str.lower()
-                )
-                last_error = e
-
-                if is_rate_limit:
-                    if hasattr(e, "response") and e.response and hasattr(e.response, "headers"):
-                        retry_hdr = e.response.headers.get("retry-after")
-                        if retry_hdr and retry_hdr.isdigit():
-                            retry_after_sec = int(retry_hdr)
-
-                    if idx < len(candidates) - 1:
-                        next_model = candidates[idx + 1]
-                        self.logger.warning(
-                            f"⚠️ [Quota Limit 429] Model '{current_model}' chạm hạn mức Rate Limit/Quota. "
-                            f"Tự động chuyển tiếp (fallback #{idx+2}) sang model '{next_model}'..."
-                        )
-                        continue
-                    else:
-                        self.logger.error(
-                            f"❌ [Toàn bộ Quota cạn kiệt] Cả {len(candidates)} model trong chuỗi fallback "
-                            f"({' -> '.join(candidates)}) đều chạm hạn mức 429. Vui lòng đợi {retry_after_sec}s trước khi thử lại."
-                        )
-                        raise openai.RateLimitError(
-                            f"Toàn bộ 3 model Gemini ({' -> '.join(candidates)}) đều hết quota/rate limit. "
-                            f"Vui lòng đợi {retry_after_sec} giây trước khi gửi yêu cầu tiếp theo.",
-                            response=getattr(e, "response", None),
-                            body=getattr(e, "body", None)
-                        )
-                else:
-                    if idx < len(candidates) - 1:
-                        next_model = candidates[idx + 1]
-                        self.logger.warning(
-                            f"⚠️ [Lỗi {type(e).__name__}] Model '{current_model}' thất bại: {e}. "
-                            f"Tự động chuyển tiếp (fallback #{idx+2}) sang model '{next_model}'..."
-                        )
-                        continue
-                    else:
-                        self.logger.error(
-                            f"❌ [Toàn bộ model thất bại] Cả {len(candidates)} model trong chuỗi fallback "
-                            f"({' -> '.join(candidates)}) đều thất bại. Lỗi cuối cùng: {type(last_error).__name__} - {last_error}"
-                        )
-                        raise last_error
-
-        if last_error is not None:
-            raise last_error
-
+            except Exception as error:
+                if not managed_gemini or getattr(error, "status_code", None) in (401, 403):
+                    raise
+                QUOTA_TRACKER.record_model_error(current_model, error)
+                last_error = error
+                self.logger.warning(f"Translation model {current_model} failed ({type(error).__name__}).")
         if completion is None:
-            return None
-
-        t_elapsed = time.perf_counter() - t0
+            raise last_error
 
         if (
             completion.choices
@@ -1275,7 +1157,8 @@ class LLM_API_Translator(BaseTranslator):
         if ": " in model_name:
             model_name = model_name.split(": ", 1)[1]
 
-        target_models = QUOTA_TRACKER.get_candidate_models(preferred_model=model_name, estimated_tokens=1024)
+        managed_gemini = self.provider in GEMINI_PROVIDERS
+        target_models = QUOTA_TRACKER.get_candidate_models(self.override_model, allow_custom=True) if managed_gemini else [model_name]
         if not target_models:
             self.logger.warning("⚠️ [Quota Tracker] Toàn bộ model đã hết quota hôm nay cho single-line translation. Giữ nguyên text gốc.")
             return clean_text
@@ -1310,82 +1193,37 @@ class LLM_API_Translator(BaseTranslator):
             user_content = "\n".join(parts)
 
         for attempt_model in target_models:
-            if QUOTA_TRACKER.is_rpd_exhausted(attempt_model):
-                continue
-
-            proxy_switched = False
-            for retry in range(2):
+            self._respect_model_delay(attempt_model)
+            request = {
+                "model": self._normalize_model(attempt_model),
+                "messages": [
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": 0.1,
+                "max_tokens": 1024,
+            }
+            try:
                 try:
-                    throttle_delay = QUOTA_TRACKER.wait_for_rpm_slot(attempt_model)
-                    if throttle_delay > 0.1:
-                        rpm_val = QUOTA_TRACKER.profiles.get(attempt_model, {}).get("rpm", 10)
-                        self.logger.info(f"⏳ [RPM Throttle] Đang chờ {throttle_delay:.2f}s theo giới hạn {rpm_val} RPM của model '{attempt_model}'...")
-
-                    self._respect_delay()
-                    effective_model = self._normalize_model(attempt_model)
-                    completion = self.client.chat.completions.create(
-                        model=effective_model,
-                        messages=[
-                            {"role": "system", "content": system_instruction},
-                            {"role": "user", "content": user_content},
-                        ],
-                        temperature=0.1,
-                        max_tokens=1024,
-                    )
-                    if completion and completion.choices and completion.choices[0].message:
-                        res = completion.choices[0].message.content.strip()
-                        if res:
-                            tokens_used = completion.usage.total_tokens if completion.usage else 0
-                            QUOTA_TRACKER.record_call(attempt_model, tokens=tokens_used)
-                            # Strip any accidental wrapping quotes
-                            if (res.startswith('"') and res.endswith('"')) or (res.startswith("'") and res.endswith("'")):
-                                res = res[1:-1].strip()
-                            return clean_manga_punctuation(res)
-                except Exception as e:
-                    err_str = str(e)
-                    is_conn_error = (
-                        isinstance(e, (openai.APIConnectionError, httpx.ConnectError, httpx.NetworkError))
-                        or "Connection error" in err_str
-                        or "actively refused" in err_str
-                        or "127.0.0.1:8080" in err_str
-                    )
-                    if is_conn_error and "generativelanguage.googleapis.com" not in getattr(self, "active_endpoint", ""):
-                        self.logger.warning(
-                            "⚠️ [Proxy Offline] Mất kết nối tới local proxy (Connection error). Tự động chuyển toàn bộ sang Google AI Studio Direct API..."
-                        )
-                        self.endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
-                        self._cached_client = None
-                        self._initialize_client(self._get_api_key())
-                        proxy_switched = True
-                        break
-
-                    is_rate_limit = (
-                        isinstance(e, openai.RateLimitError)
-                        or "429" in err_str
-                        or "RESOURCE_EXHAUSTED" in err_str
-                        or "quota" in err_str.lower()
-                        or "rate_limit" in err_str.lower()
-                    )
-                    if is_rate_limit:
-                        QUOTA_TRACKER.record_429_exhaustion(attempt_model, reason=err_str)
-                        self.logger.warning(f"translate_single: '{attempt_model}' chạm giới hạn rate limit/quota (429). Tự động chuyển sang model tiếp theo trong chain...")
-                        break
-
-                    is_server_overload = (
-                        "503" in err_str
-                        or "high demand" in err_str.lower()
-                        or "overloaded" in err_str.lower()
-                        or "unavailable" in err_str.lower()
-                    )
-                    if is_server_overload:
-                        self.logger.warning(f"translate_single: '{attempt_model}' đang quá tải (503 / high demand). Chuyển sang model tiếp theo...")
-                        break
-
-                    self.logger.warning(f"translate_single with '{attempt_model}' failed: {e}. Retrying/falling back...")
-                    time.sleep(0.5 + random.uniform(0.1, 0.4))
-
-            if proxy_switched:
-                continue
+                    completion = self.client.chat.completions.create(**request)
+                except Exception as error:
+                    if not self._retry_gemini_direct(error, current_api_key):
+                        raise
+                    completion = self.client.chat.completions.create(**request)
+                if managed_gemini:
+                    QUOTA_TRACKER.record_call(attempt_model)
+                if completion.choices and completion.choices[0].finish_reason != "length":
+                    text = (completion.choices[0].message.content or "").strip()
+                    if text:
+                        if len(text) > 1 and text[0] in ('"', "'") and text[0] == text[-1]:
+                            text = text[1:-1].strip()
+                        return clean_manga_punctuation(text)
+            except Exception as error:
+                if managed_gemini:
+                    QUOTA_TRACKER.record_model_error(attempt_model, error)
+                self.logger.warning(f"Direct translation with {attempt_model} failed ({type(error).__name__}).")
+                if getattr(error, "status_code", None) in (401, 403):
+                    break
 
         return clean_text
 
@@ -1401,6 +1239,13 @@ class LLM_API_Translator(BaseTranslator):
         dispatches to Gemini with Tiered Model Selection, validates 1:1 ID integrity,
         proactively throttles RPM, and handles quota exhaustion with clean resume checkpoints.
         """
+        cancelled = getattr(proxy_or_buffer, "is_cancelled", None)
+
+        def check_cancelled():
+            if cancelled is not None and cancelled():
+                raise CancelledError("Chapter translation cancelled.")
+
+        check_cancelled()
         if hasattr(proxy_or_buffer, "is_empty") and proxy_or_buffer.is_empty():
             return {}
 
@@ -1467,23 +1312,31 @@ class LLM_API_Translator(BaseTranslator):
                 f"\nIMPORTANT OVERRIDE: For Chapter Batch Translation, ALWAYS strictly format your output according to Rule 8 ('pages' array with 'page_index' and 'dialogues'), ignoring any conflicting output format instructions above."
             )
 
+        managed_gemini = self.provider in GEMINI_PROVIDERS
         merged_result_map: Dict[int, Dict[Union[int, str], Dict[str, str]]] = {}
 
         for b_idx, payload_obj in enumerate(sub_payloads, start=1):
+            check_cancelled()
             sub_dialogues_count = sum(len(p.blocks) for p in payload_obj.pages) if hasattr(payload_obj, "pages") else 1
-            payload_json_str = payload_obj.model_dump_json(indent=2)
+            if is_proxy:
+                payload_obj.context = proxy_or_buffer.context_engine.get_context_payload(src_lang, tgt_lang)
+            payload_json_str = payload_obj.model_dump_json(exclude_none=True)
             dynamic_max_tokens = min(16384, max(8192, sub_dialogues_count * 150))
 
-            # Retrieve candidate models prioritizing Tier 1 (High RPD Flash Lite)
-            fallback_models = QUOTA_TRACKER.get_candidate_models(preferred_model=model_name, estimated_tokens=dynamic_max_tokens)
+            fallback_models = (
+                QUOTA_TRACKER.get_candidate_models(model_name, allow_custom=bool(self.override_model))
+                if managed_gemini else [model_name]
+            )
 
-            if not fallback_models or QUOTA_TRACKER.are_all_quotas_exhausted():
+            if not fallback_models:
                 resume_file = QUOTA_TRACKER.save_resume_state(
                     chapter_info={"src_lang": src_lang, "tgt_lang": tgt_lang, "total_dialogues": total_dialogues},
                     completed_sub_batches=b_idx - 1,
                     total_sub_batches=len(sub_payloads),
                     results=merged_result_map
                 )
+                if not QUOTA_TRACKER.are_all_quotas_exhausted():
+                    raise RuntimeError(f"Các model Gemini đang tạm nghỉ. Tiến độ đã lưu tại '{resume_file}'.")
                 reset_timing = QUOTA_TRACKER.get_reset_timing_info()
                 exhaust_msg = (
                     f"Đã dùng hết quota ngày hôm nay cho tất cả model khả dụng (Đã hoàn thành {b_idx-1}/{len(sub_payloads)} sub-batches). "
@@ -1499,27 +1352,22 @@ class LLM_API_Translator(BaseTranslator):
                 if sub_success:
                     break
 
-                if QUOTA_TRACKER.is_rpd_exhausted(attempt_model):
-                    self.logger.info(f"⏭️ [Quota Tracker] Bỏ qua model '{attempt_model}' (RPD hôm nay đã cạn).")
-                    continue
-
-                proxy_switched = False
-                for retry in range(3):
+                for retry in range(2):
+                    check_cancelled()
                     try:
-                        throttle_delay = QUOTA_TRACKER.wait_for_rpm_slot(attempt_model)
-                        if throttle_delay > 0.1:
-                            rpm_val = QUOTA_TRACKER.profiles.get(attempt_model, {}).get("rpm", 10)
-                            self.logger.info(f"⏳ [RPM Throttling] Đang chờ {throttle_delay:.2f}s theo giới hạn {rpm_val} RPM của model '{attempt_model}'...")
-
-                        self._respect_delay()
+                        self._respect_model_delay(attempt_model)
+                        check_cancelled()
                         effective_model = self._normalize_model(attempt_model)
-                        tier_name = QUOTA_TRACKER.profiles.get(attempt_model, {}).get("tier", "standard").upper()
-                        rem_rpd = QUOTA_TRACKER.get_remaining_rpd(attempt_model)
                         self.logger.info(
-                            f"Dispatching Chapter Batch (Sub-batch {b_idx}/{len(sub_payloads)}, {sub_dialogues_count} dialogues) "
-                            f"using model '{effective_model}' [{tier_name} Tier, Rem RPD: {rem_rpd}] (Attempt {retry+1})..."
+                            f"Chapter batch {b_idx}/{len(sub_payloads)} with {sub_dialogues_count} dialogues "
+                            f"using {effective_model} (attempt {retry + 1})."
                         )
-                        completion = self.client.chat.completions.create(
+                        inference = (
+                            {"reasoning_effort": "low"}
+                            if managed_gemini and effective_model in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash")
+                            else {}
+                        )
+                        request = dict(
                             model=effective_model,
                             messages=[
                                 {"role": "system", "content": system_instruction},
@@ -1528,90 +1376,55 @@ class LLM_API_Translator(BaseTranslator):
                             response_format={"type": "json_object"},
                             temperature=self.temperature,
                             max_tokens=dynamic_max_tokens,
+                            **inference,
                         )
-                        if completion and completion.choices and completion.choices[0].message:
-                            content = completion.choices[0].message.content
-                            if content:
-                                if is_proxy or hasattr(proxy_or_buffer, "validate_and_unpack"):
-                                    valid, sub_res_map, err_msg = proxy_or_buffer.validate_and_unpack(payload_obj, content)
-                                    if not valid:
-                                        raise ValueError(f"Validation Failure on '{effective_model}': {err_msg}")
-                                    # Update rolling memory with translated dialogues
-                                    translated_snippets = []
-                                    for p_res in sub_res_map.values():
-                                        for d_val in p_res.values():
-                                            translated_snippets.append(d_val.get("translation", ""))
-                                    if hasattr(proxy_or_buffer, "context_engine"):
-                                        proxy_or_buffer.context_engine.update_rolling_history(translated_snippets)
-                                else:
-                                    sub_res_map = proxy_or_buffer.unpack_response(content)
-
-                                for p_k, p_v in sub_res_map.items():
-                                    if p_k not in merged_result_map:
-                                        merged_result_map[p_k] = {}
-                                    merged_result_map[p_k].update(p_v)
-
-                                tokens_used = completion.usage.total_tokens if completion.usage else 0
-                                QUOTA_TRACKER.record_call(attempt_model, tokens=tokens_used)
-                                self.logger.info(f"✓ Sub-batch {b_idx}/{len(sub_payloads)} validated and translated with model '{effective_model}' (Tokens: {tokens_used}, Rem RPD: {QUOTA_TRACKER.get_remaining_rpd(attempt_model)}).")
-                                sub_success = True
-                                break
-                    except Exception as e:
-                        last_error = e
-                        err_str = str(e)
-                        is_conn_error = (
-                            isinstance(e, (openai.APIConnectionError, httpx.ConnectError, httpx.NetworkError))
-                            or "Connection error" in err_str
-                            or "actively refused" in err_str
-                            or "127.0.0.1:8080" in err_str
-                        )
-                        if is_conn_error and "generativelanguage.googleapis.com" not in getattr(self, "active_endpoint", ""):
-                            self.logger.warning(
-                                "⚠️ [Proxy Offline] Mất kết nối tới local proxy (Connection error). Tự động chuyển toàn bộ sang Google AI Studio Direct API..."
-                            )
-                            self.endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
-                            self._cached_client = None
-                            self._initialize_client(self._get_api_key())
-                            proxy_switched = True
+                        try:
+                            completion = self.client.chat.completions.create(**request)
+                        except Exception as error:
+                            check_cancelled()
+                            if not self._retry_gemini_direct(error, current_api_key):
+                                raise
+                            check_cancelled()
+                            completion = self.client.chat.completions.create(**request)
+                        if managed_gemini:
+                            QUOTA_TRACKER.record_call(attempt_model)
+                        check_cancelled()
+                        if not completion.choices or completion.choices[0].finish_reason == "length":
+                            raise ValueError("Missing or truncated chapter translation response.")
+                        content = completion.choices[0].message.content
+                        if not content:
+                            raise ValueError("Empty chapter translation response.")
+                        if is_proxy or hasattr(proxy_or_buffer, "validate_and_unpack"):
+                            valid, sub_res_map, error_message = proxy_or_buffer.validate_and_unpack(payload_obj, content)
+                            if not valid:
+                                raise ValueError(f"Validation failure from {effective_model}: {error_message}")
+                            check_cancelled()
+                            if is_proxy:
+                                proxy_or_buffer.context_engine.update_rolling_history([
+                                    dialogue["translation"] for page in sub_res_map.values() for dialogue in page.values()
+                                ])
+                        else:
+                            sub_res_map = proxy_or_buffer.unpack_response(content)
+                        check_cancelled()
+                        for page_id, translations in sub_res_map.items():
+                            merged_result_map.setdefault(page_id, {}).update(translations)
+                        self.logger.info(f"Chapter batch {b_idx}/{len(sub_payloads)} validated with {effective_model}.")
+                        sub_success = True
+                        break
+                    except CancelledError:
+                        raise
+                    except Exception as error:
+                        check_cancelled()
+                        last_error = error
+                        if getattr(error, "status_code", None) in (401, 403):
+                            raise
+                        if managed_gemini and QUOTA_TRACKER.record_model_error(attempt_model, error):
                             break
-
-                        is_rate_limit = (
-                            isinstance(e, openai.RateLimitError)
-                            or "429" in err_str
-                            or "RESOURCE_EXHAUSTED" in err_str
-                            or "quota" in err_str.lower()
-                            or "rate_limit" in err_str.lower()
-                        )
-                        if is_rate_limit:
-                            QUOTA_TRACKER.record_429_exhaustion(attempt_model, reason=err_str)
-                            self.logger.warning(
-                                f"⚠️ [Quota Limit 429] Model '{attempt_model}' chạm hạn mức Rate Limit/Quota. "
-                                f"Tự động chuyển tiếp ngay sang model dự phòng tiếp theo trong chain..."
-                            )
-                            break
-
-                        is_server_overload = (
-                            "503" in err_str
-                            or "high demand" in err_str.lower()
-                            or "overloaded" in err_str.lower()
-                            or "unavailable" in err_str.lower()
-                        )
-                        if is_server_overload:
-                            self.logger.warning(
-                                f"⚠️ [Server Overloaded 503] Model '{attempt_model}' đang quá tải (high demand / 503). "
-                                f"Tự động chuyển tiếp ngay sang model dự phòng tiếp theo trong chain..."
-                            )
-                            break
-
-                        backoff = (1.5 ** retry) + random.uniform(0.1, 0.5)
-                        self.logger.warning(f"Chapter sub-batch {b_idx} attempt with '{attempt_model}' failed: {e}. Backing off {backoff:.2f}s...")
-                        time.sleep(backoff)
-
-                if proxy_switched:
-                    continue
+                        if retry == 0:
+                            time.sleep(1)
 
             if not sub_success:
-                if QUOTA_TRACKER.are_all_quotas_exhausted():
+                if managed_gemini and QUOTA_TRACKER.are_all_quotas_exhausted():
                     resume_file = QUOTA_TRACKER.save_resume_state(
                         chapter_info={"src_lang": src_lang, "tgt_lang": tgt_lang, "total_dialogues": total_dialogues},
                         completed_sub_batches=b_idx - 1,
@@ -1629,6 +1442,5 @@ class LLM_API_Translator(BaseTranslator):
                 self.logger.error(f"Fatal: All model fallbacks failed for chapter sub-batch {b_idx}: {last_error}")
                 raise last_error
 
+        check_cancelled()
         return merged_result_map
-
-            

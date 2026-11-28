@@ -2,7 +2,10 @@ from typing import Dict
 import os
 import os.path as osp
 import json
+import shutil
 import sys
+from tempfile import NamedTemporaryFile
+from time import sleep
 
 ICON_PATH = 'icons/icon.icns'
 
@@ -11,13 +14,92 @@ LOGGING_PATH = osp.join(PROGRAM_PATH, 'logs')
 
 LIBS_PATH = osp.join(PROGRAM_PATH, 'data/libs')
 
-STYLESHEET_PATH = osp.join(PROGRAM_PATH, 'config/stylesheet.css')
-THEME_PATH = osp.join(PROGRAM_PATH, 'config/themes.json')
-CONFIG_PATH = osp.join(PROGRAM_PATH, 'config/config.json')
+# --- User settings -----------------------------------------------------------
+# Every personal setting lives in ONE portable folder so it can be backed up or
+# synced as a whole. These constants are the single source of truth for its paths.
+USER_SETTING_DIR = osp.join(PROGRAM_PATH, 'user-setting')
+CONFIG_PATH = osp.join(USER_SETTING_DIR, 'config.json')
+SECRETS_PATH = osp.join(USER_SETTING_DIR, 'secrets.json')
+THEME_PATH = osp.join(USER_SETTING_DIR, 'themes.json')
+STYLESHEET_PATH = osp.join(USER_SETTING_DIR, 'stylesheet.css')
+DEFAULT_TEXTSTYLE_DIR = osp.join(USER_SETTING_DIR, 'textstyles')
 
-DEFAULT_TEXTSTYLE_DIR = osp.join(PROGRAM_PATH, 'config/textstyles')
-if not osp.exists(DEFAULT_TEXTSTYLE_DIR):
-    os.makedirs(DEFAULT_TEXTSTYLE_DIR)
+# Legacy location, kept only so the one-shot migration below can find old installs.
+_LEGACY_CONFIG_DIR = osp.join(PROGRAM_PATH, 'config')
+_LEGACY_TEXTSTYLE_DIR = osp.join(_LEGACY_CONFIG_DIR, 'textstyles')
+
+
+def atomic_write(path, write, *, keep_backup=False):
+    """Write a sibling temporary file, then replace the destination in one step."""
+    path = osp.abspath(path)
+    temp_path = None
+    try:
+        with NamedTemporaryFile(dir=osp.dirname(path), delete=False) as output:
+            temp_path = output.name
+            write(output)
+            output.flush()
+            os.fsync(output.fileno())
+        if keep_backup and osp.isfile(path):
+            with open(path, 'rb') as old:
+                atomic_write(path + '.backup', lambda output: shutil.copyfileobj(old, output))
+        for attempt in range(3):
+            try:
+                os.replace(temp_path, path)
+                temp_path = None
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                sleep(0.05)
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def migrate_user_settings():
+    """Resume moving missing user settings from config/ into user-setting/.
+
+    Runs at import, before anything reads these paths. Idempotent: it never
+    clobbers an existing profile.
+
+    config.json / secrets.json / textstyles/ are user-only data and are MOVED.
+    themes.json / stylesheet.css ship as tracked defaults in config/ and are
+    COPIED, so the repo keeps its pristine defaults for fresh installs.
+    """
+    os.makedirs(DEFAULT_TEXTSTYLE_DIR, exist_ok=True)
+    for name in ('themes.json', 'stylesheet.css'):
+        src = osp.join(_LEGACY_CONFIG_DIR, name)
+        dst = osp.join(USER_SETTING_DIR, name)
+        if osp.isfile(src) and not osp.lexists(dst):
+            try:
+                with open(src, 'rb') as defaults:
+                    atomic_write(dst, lambda output: shutil.copyfileobj(defaults, output))
+            except OSError:
+                print(f'[user-setting] Could not copy {name}')
+
+    moves = [(osp.join(_LEGACY_CONFIG_DIR, name), osp.join(USER_SETTING_DIR, name))
+             for name in ('config.json', 'secrets.json')]
+    try:
+        styles = os.listdir(_LEGACY_TEXTSTYLE_DIR)
+    except FileNotFoundError:
+        styles = []
+    except OSError:
+        styles = []
+        print('[user-setting] Could not list legacy text styles')
+    moves.extend((osp.join(_LEGACY_TEXTSTYLE_DIR, name), osp.join(DEFAULT_TEXTSTYLE_DIR, name))
+                 for name in styles)
+    for src, dst in moves:
+        if osp.exists(src) and not osp.lexists(dst):
+            try:
+                shutil.move(src, dst)
+            except OSError:
+                print(f'[user-setting] Could not migrate {osp.basename(src)}')
+
+
+migrate_user_settings()
 
 
 CONFIG_FONTSIZE_HEADER = 18

@@ -257,7 +257,6 @@ class PaddleOCREngine(OCRBase):
                     ocr_lang = "English" if self.lang.startswith("en") else ("Japanese" if "ja" in self.lang else "English")
                     self._llm_ocr_instance = LLM_OCR(
                         provider="Google",
-                        model="gemini-2.5-flash-lite",
                         language=ocr_lang
                     )
                 orig_texts = {id(blk): blk.get_text() for blk in fallback_blks}

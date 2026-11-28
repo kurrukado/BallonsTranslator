@@ -1,0 +1,13 @@
+{
+  "module": {
+    "translate_source": "English",
+    "translate_target": "Tiếng Việt",
+    "translator": "LLM_API_Translator",
+    "translator_params": {
+      "LLM_API_Translator": {
+        "provider": "Google",
+        "model": "gemini-4-hydrogen"
+      }
+    }
+  }
+}

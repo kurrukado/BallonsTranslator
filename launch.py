@@ -232,14 +232,8 @@ def main():
     # yield QWindowsContext: OleInitialize() failed on py3.10, 
     from modules.base import init_module_registries
     from modules.prepare_local_files import prepare_local_files_forall
-    from utils.gemini_proxy_launcher import ensure_gemini_proxy_running
     init_module_registries()
     prepare_local_files_forall()
-    try:
-        ensure_gemini_proxy_running()
-    except Exception as e:
-        LOGGER.warning(f"Could not auto-start Gemini Proxy: {e}")
-
     if not args.headless and not args.headless_continuous:
         ps = QGuiApplication.primaryScreen()
         shared.LDPI = ps.logicalDotsPerInch()

@@ -124,51 +124,6 @@ class WindowsOCR(OCRBase):
         text_pass2 = await self._recognize_single_crop(enhanced)
         return text_pass2.strip()
 
-    def _is_high_stylization_crop(self, crop: np.ndarray) -> tuple:
-        """
-        Analyze image crop gradients and edge statistics to detect heavy brush lettering,
-        distressed fonts, or hand-drawn comic SFX before attempting standard WinRT OCR.
-        """
-        if crop is None or crop.size == 0:
-            return False, ""
-        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
-        h, w = gray.shape
-        if h < 15 or w < 15:
-            return False, ""
-
-        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-        mag = cv2.magnitude(gx, gy)
-        mag_active = mag[mag > 25]
-        mag_std = float(np.std(mag_active)) if mag_active.size > 20 else 0.0
-
-        edges = cv2.Canny(gray, 50, 150)
-        edge_density = float(np.count_nonzero(edges) / max(1, h * w))
-
-        if mag_std > 70.0 or (edge_density > 0.12 and mag_std > 50.0):
-            return True, f"high_stylization (mag_std={mag_std:.1f}, edge_density={edge_density:.2f})"
-        return False, ""
-
-    def _is_suspicious_text(self, text: str, blk: TextBlock, crop: np.ndarray) -> tuple:
-        """
-        Analyze WinRT OCR output for garbage characters or missing text.
-        Allows all valid 1-word exclamations ('YUREA!', 'WHAT?', 'NO!') with alphanumeric characters.
-        """
-        if not text or not text.strip():
-            return True, "empty_text"
-
-        cleaned = text.strip()
-        has_alnum = any(c.isalnum() for c in cleaned)
-        if not has_alnum:
-            return True, "no_alphanumeric_letters"
-
-        standard_punct = set(" .,!?'\"-:;()[]/…–—~")
-        garbage_chars = [c for c in cleaned if not (c.isalnum() or c in standard_punct)]
-        if len(garbage_chars) / max(1, len(cleaned)) > 0.40:
-            return True, f"high_garbage_ratio ({len(garbage_chars)}/{len(cleaned)})"
-
-        return False, ""
-
     def _ocr_blk_list(self, img: np.ndarray, blk_list: List[TextBlock], *args, **kwargs) -> None:
         if self._engine is None:
             self._load_model()
@@ -244,7 +199,6 @@ class WindowsOCR(OCRBase):
                     ocr_lang = "English" if self.language_code.startswith("en") else ("Japanese" if "ja" in self.language_code else "English")
                     self._llm_ocr_instance = LLM_OCR(
                         provider="Google",
-                        model="gemini-3.5-flash-lite",
                         language=ocr_lang
                     )
                 orig_texts = {id(blk): blk.get_text() for blk in fallback_blks}

@@ -5,6 +5,7 @@ import piexif.helper
 import numpy as np
 import os.path as osp
 from typing import Tuple, Union, List, Dict
+from threading import Lock
 from PIL import Image
 
 from .logger import logger as LOGGER
@@ -13,6 +14,9 @@ from .textblock import TextBlock, FontFormat
 from .config import pcfg, RunStatus
 from . import shared
 from .exceptions import ImgnameNotInProjectException, ProjectLoadFailureException, ProjectDirNotExistException, ProjectNotSupportedException
+
+# ponytail: serialize project JSON writes in this process. Use per-path locks if concurrent project saves need parallelism.
+project_write_lock = Lock()
 
 
 def get_last_modified_file(file_prefix, exts, ext_fallback=None):
@@ -123,22 +127,37 @@ class ProjImgTrans:
         return self.type+'_'+osp.basename(self.directory)
 
     def load(self, directory: str, json_path: str = None) -> bool:
+        previous = self.__dict__.copy()
+        try:
+            return self._load(directory, json_path)
+        except Exception:
+            self.__dict__ = previous
+            raise
+
+    def _load(self, directory: str, json_path: str = None) -> bool:
         self.directory = directory
+        self.new_pages = []
+        self._fuzzy_inpainted_list = None
         if json_path is None:
             self.proj_path = osp.join(self.directory, self.proj_name() + '.json')
         else:
             self.proj_path = json_path
         new_proj = False
-        if not osp.exists(self.proj_path):
+        backup_path = self.proj_path + '.backup'
+        source = self.proj_path if osp.exists(self.proj_path) else backup_path
+        if not osp.exists(source):
             new_proj = True
             self.new_project()
         else:
             try:
-                with open(self.proj_path, 'r', encoding='utf8') as f:
-                    proj_dict = json.loads(f.read())
+                with open(source, 'rb') as f:
+                    payload = f.read()
+                proj_dict = json.loads(payload)
             except Exception as e:
                 raise ProjectLoadFailureException(e)
             self.load_from_dict(proj_dict)
+            if source == backup_path:
+                shared.atomic_write(self.proj_path, lambda output: output.write(payload))
         if not osp.exists(self.inpainted_dir()):
             os.makedirs(self.inpainted_dir())
         if not osp.exists(self.mask_dir()):
@@ -212,16 +231,17 @@ class ProjImgTrans:
                 self.set_current_img_byidx(0)
 
     def get_page_progress(self, pagename: str):
-        if pagename not in self._image_info:
+        info = self._image_info.get(pagename)
+        if info is None or self.is_result_pending(pagename):
             return False
-        fin_code = self._image_info[pagename].get('finish_code', 0)
+        fin_code = info.get('finish_code', 0)
         is_fin = (fin_code & pcfg.module.finish_code) == pcfg.module.finish_code
         if not is_fin:
             return False
         # If translation is enabled, ensure all blocks on this page actually have non-empty translations
         if pcfg and hasattr(pcfg, "module") and pcfg.module.enable_translate and pagename in self.pages:
             page_blks = self.pages[pagename]
-            if page_blks and any(not getattr(blk, 'translation', '').strip() for blk in page_blks):
+            if any(blk.text and blk.get_text().strip() and not (blk.translation or '').strip() for blk in page_blks):
                 return False
         return True
 
@@ -230,6 +250,19 @@ class ProjImgTrans:
 
     def update_page_progress(self, pagename, code):
         self._image_info[pagename]['finish_code'] |= code 
+
+    def clear_page_progress(self, pagename, code):
+        self._image_info[pagename]['finish_code'] &= ~code
+
+    def is_result_pending(self, pagename: str) -> bool:
+        return bool(self._image_info.get(pagename, {}).get('result_pending', False))
+
+    def set_result_pending(self, pagename, pending=True):
+        info = self._image_info[pagename]
+        previous = info.pop('result_pending', False)
+        if pending:
+            info['result_pending'] = True
+        return previous
 
     def load_translation_from_txt(self, file_path: str):
         page_list = parse_txt_translation(file_path)
@@ -266,13 +299,11 @@ class ProjImgTrans:
         return all_matched, {'missing_pages': missing_pages, 'unmatched_pages': unmatched_pages, 'unexpected_pages': unexpected_pages, 'matched_pages': matched_pages}
 
     def load_from_json(self, json_path: str):
-        old_dir = self.directory
         directory = osp.dirname(json_path)
         try:
             self.load(directory, json_path=json_path)
         except Exception as e:
-            self.load(old_dir)
-            raise ProjectLoadFailureException(e)
+            raise ProjectLoadFailureException(e) from e
 
     def set_current_img(self, imgname: str):
         if imgname is not None:
@@ -327,6 +358,7 @@ class ProjImgTrans:
         self.set_current_img(None)
         imglist = find_all_imgs(self.directory, abs_path=False, sort=True)
         self.pages = {}
+        self.not_found_pages = {}
         self._pagename2idx = {}
         self._idx2pagename = {}
         self._image_info = {}
@@ -349,46 +381,10 @@ class ProjImgTrans:
         if proj_dir and not osp.exists(proj_dir):
             os.makedirs(proj_dir, exist_ok=True)
             
-        tmp_save_tgt = self.proj_path + f'.tmp_{os.getpid()}'
-        try:
-            dict_data = self.to_dict()
-            json_str = json.dumps(dict_data, ensure_ascii=False, cls=TextBlkEncoder)
-            with open(tmp_save_tgt, "w", encoding="utf-8") as f:
-                f.write(json_str)
-        except Exception as e:
-            LOGGER.error(f'Failed to serialize project to JSON: {e}')
-            if osp.exists(tmp_save_tgt):
-                try:
-                    os.remove(tmp_save_tgt)
-                except Exception:
-                    pass
-            return
-
-        # Atomic replace with retry for Windows file locking
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                if osp.exists(self.proj_path) and keep_exist_as_backup:
-                    backup_path = self.proj_path + '.backup'
-                    if osp.exists(backup_path):
-                        try:
-                            os.remove(backup_path)
-                        except Exception:
-                            pass
-                    os.replace(self.proj_path, backup_path)
-                os.replace(tmp_save_tgt, self.proj_path)
-                break
-            except Exception as e:
-                if attempt == max_retries - 1:
-                    LOGGER.warning(f"Failed to replace {self.proj_path}: {e}. Falling back to direct write.")
-                    try:
-                        shutil.copy2(tmp_save_tgt, self.proj_path)
-                        os.remove(tmp_save_tgt)
-                    except Exception as err:
-                        LOGGER.error(f"Fallback write also failed: {err}")
-                else:
-                    time.sleep(0.05)
-
+        with project_write_lock:
+            payload = json.dumps(self.to_dict(), ensure_ascii=False, cls=TextBlkEncoder).encode('utf-8')
+            shared.atomic_write(self.proj_path, lambda output: output.write(payload),
+                                keep_backup=keep_exist_as_backup)
         LOGGER.debug(f'project saved to {self.proj_path}')
 
     def to_dict(self) -> Dict:

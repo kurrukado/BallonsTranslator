@@ -4,7 +4,7 @@
 # BalloonsTranslator — Low-Cost & Local AI Edition
 [![License](https://img.shields.io/badge/License-GPL--3.0-yellow.svg)](LICENSE)
 
-[English](README_EN.md) | [Tiếng Việt](README.md) | [简体中文](doc/README_CN.md) | [日本語](doc/README_JA.md)
+[English](README_EN.md) | [Tiếng Việt](README.md)
 
 ---
 
@@ -16,7 +16,7 @@ This fork aims to optimize costs and enhance translation quality using low-cost 
 - **On-Device Inpainting & Erasing**: Powered by **Clean-Canvas LaMa Large** combined with **Laplacian Multi-Band Pyramid Blending** running directly on GPU/CPU.
 - **Local Automated Text Detection**: Utilizes **ComicTextDetector 2K High-DPI (1536px)** with enhanced boundary sensitivity to accurately isolate complex speech bubbles and free-floating text outside dialogue frames.
 - **Local Multi-Tier OCR**: Integrates native **Windows Media OCR** (built into Windows) coupled with **PaddleOCR**.
-- **Built-in Fonts**: Yuki-CCMarianChurchlandJournal and CCWildWordsRoman (sourced from a Facebook group).
+- **Custom fonts** can be placed in your local `fonts/` directory.
 
 ---
 
@@ -45,13 +45,17 @@ All foundational contributions to GUI architecture, canvas rendering, and core a
    ```
 
 3. **Launch the Application**:
-   - **Method 1 (Recommended)**: Double-click `start.bat` to automatically launch the proxy and translation interface.
+   - **Method 1 (Recommended)**: Double-click `start.bat`. The first launch installs dependencies and downloads the required models.
    - **Method 2 (Command Line)**:
      ```bash
-     python launch.py --frozen
+     python launch.py
      ```
 
 ---
+
+## Local settings
+
+The app creates `user-setting/` on launch. For manual setup, copy the [settings example](config/settings.example.json) to `user-setting/config.json` and the [API key example](config/secrets.example.json) to `user-setting/secrets.json` if those destination files are missing. Enter your Gemini API key in your local secrets file. Git ignores `user-setting/`.
 
 # License & Disclaimer
 

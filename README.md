@@ -4,7 +4,7 @@
 # BalloonsTranslator — Low-Cost & Local AI Edition
 [![License](https://img.shields.io/badge/License-GPL--3.0-yellow.svg)](LICENSE)
 
-[Tiếng Việt](README.md) | [English](README_EN.md) | [简体中文](doc/README_CN.md) | [日本語](doc/README_JA.md)
+[Tiếng Việt](README.md) | [English](README_EN.md)
 
 ---
 
@@ -16,7 +16,7 @@ Bản phân nhánh này nhằm tối ưu chi phí và nâng cao chất lượng 
 - **Khôi phục Nền & Xóa chữ Cục bộ**: Sử dụng **Clean-Canvas LaMa Large** kết hợp thuật toán **Laplacian Multi-Band Pyramid Blending** chạy trực tiếp trên GPU/CPU.
 - **Nhận diện Vùng Chữ Tự Động (Local Text Detection)**: Sử dụng **ComicTextDetector 2K High-DPI (1536px)** với độ nhạy biên cao, bóc tách chính xác các khung thoại phức tạp và chữ rơi tự do ngoài bóng thoại.
 - **Nhận diện Ký tự Đa Tầng Cục bộ (Local Multi-Tier OCR)**: Tích hợp **Windows Media OCR** (sẵn trên Windows) kết hợp **PaddleOCR**
-- **Font chữ có sẵn**: Yuki-CCMarianChurchlandJournal và CCWildWordsRoman (nguồn từ nhóm trên facebook).
+- **Font tùy chỉnh** có thể đặt trong thư mục `fonts/` trên máy.
 ---
 
 ### 🙏 Lời Cảm Ơn & Nguồn Gốc Dự Án (Credits & Upstream Attribution)
@@ -44,13 +44,17 @@ Mọi đóng góp cốt lõi về kiến trúc giao diện GUI, canvas rendering
    ```
 
 3. **Khởi chạy chương trình**:
-   - **Cách 1 (Khuyên dùng)**: Nhấp đúp vào file `start.bat` để tự động bật proxy và giao diện dịch.
+   - **Cách 1 (Khuyên dùng)**: Nhấp đúp `start.bat`. Lần đầu chương trình cài thư viện và tải model cần thiết.
    - **Cách 2 (Dòng lệnh)**:
      ```bash
-     python launch.py --frozen
+     python launch.py
      ```
 
 ---
+
+## Cấu hình cá nhân
+
+Ứng dụng tự tạo `user-setting/` khi chạy. Để cấu hình thủ công, sao chép [mẫu thiết lập](config/settings.example.json) thành `user-setting/config.json` và [mẫu API key](config/secrets.example.json) thành `user-setting/secrets.json` nếu các tệp đích chưa có. Điền Gemini API key trong tệp secrets ở máy của bạn. Thư mục `user-setting/` được Git bỏ qua.
 
 # Giấy phép & Tuyên bố miễn trừ trách nhiệm (License)
 
