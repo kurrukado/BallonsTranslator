@@ -45,11 +45,16 @@ All foundational contributions to GUI architecture, canvas rendering, and core a
    ```
 
 3. **Launch the Application**:
-   - **Method 1 (Recommended)**: Double-click `start.bat`. The first launch installs dependencies and downloads the required models.
-   - **Method 2 (Command Line)**:
+   - **Windows launcher**: Double-click `BalloonsTranslator.exe` if you've built it. The launcher opens `start.bat` when initial setup is required.
+   - **From source**: Double-click `start.bat` to install dependencies, download the models, and open the app.
+   - **Command line**:
      ```bash
      python launch.py
      ```
+
+To build the launcher, run `cargo build --release --manifest-path launcher/Cargo.toml` in the Visual Studio x64 Native Tools Command Prompt with the Windows SDK installed. Copy `launcher/target/release/BalloonsTranslator.exe` next to `launch.py`.
+
+To try inpaint isolation on Windows, run `.\BalloonsTranslator.exe --isolated-inpaint` in PowerShell after setup. This runs the inpainter separately from the UI and may use more RAM. Unloading models also closes the inpaint worker and releases its resources.
 
 ---
 

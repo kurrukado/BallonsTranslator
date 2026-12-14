@@ -65,26 +65,6 @@ def det_rearrange_forward(
             tgtmap = einops.rearrange(tgtmap, 'c h w -> c w h')
         return tgtmap[None, ...]
 
-    def _patch2batches(patch_lst: List[np.ndarray], p_num: int, transpose: bool):
-        if transpose:
-            patch_lst = einops.rearrange(patch_lst, '(p_num pw_num) ph pw c -> p_num (pw_num pw) ph c', p_num=p_num)
-        else:
-            patch_lst = einops.rearrange(patch_lst, '(p_num pw_num) ph pw c -> p_num ph (pw_num pw) c', p_num=p_num)
-        
-        batches = [[]]
-        for ii, patch in enumerate(patch_lst):
-
-            if len(batches[-1]) >= max_batch_size:
-                batches.append([])
-            p, down_scale_ratio, pad_h, pad_w = square_pad_resize(patch, tgt_size=tgt_size)
-
-            assert pad_h == pad_w
-            pad_size = pad_h
-            batches[-1].append(p)
-            if verbose:
-                cv2.imwrite(f'result/rearrange_{ii}.png', p[..., ::-1])
-        return batches, down_scale_ratio, pad_size
-
     h, w = img.shape[:2]
     transpose = False
     if h < w:
@@ -114,39 +94,57 @@ def det_rearrange_forward(
 
     ph_num = int(np.ceil(h / ph))
     ph_step = int((h - ph) / (ph_num - 1)) if ph_num > 1 else 0
-    rel_step_list = []
-    patch_list = []
-    for ii in range(ph_num):
-        t = ii * ph_step
-        b = t + ph
-        rel_step_list.append(t / h)
-        patch_list.append(img[t: b])
-
+    rel_step_list = [ii * ph_step / h for ii in range(ph_num)]
     p_num = int(np.ceil(ph_num / pw_num))
     pad_num = p_num * pw_num - ph_num
-    for ii in range(pad_num):
-        patch_list.append(np.zeros_like(patch_list[0]))
 
-    batches, down_scale_ratio, pad_size = _patch2batches(patch_list, p_num, transpose)
-
+    # Assemble only the current batch, even for a whole webtoon strip.
     db_lst, mask_lst = [], []
-    for batch in batches:
-        batch = np.array(batch)
-        db, mask = dbnet_batch_forward(batch, device=device)
+    max_batch_size = max(1, min(p_num, max_batch_size))
+    batch = np.empty((max_batch_size, tgt_size, tgt_size, img.shape[2]), dtype=img.dtype)
+    start = 0
+    while start < p_num:
+        count = min(max_batch_size, p_num - start)
+        for ii in range(count):
+            patch = np.zeros((ph, ph, img.shape[2]), dtype=img.dtype)
+            for j in range(pw_num):
+                index = (start + ii) * pw_num + j
+                if index >= ph_num:
+                    break
+                t = index * ph_step
+                patch[:, j*w:(j+1)*w] = img[t:t+ph]
+            if transpose:
+                patch = patch.transpose(1, 0, 2)
+            batch[ii], _, pad_size, pad_w = square_pad_resize(patch, tgt_size=tgt_size)
+            del patch
+            assert pad_size == pad_w
+            if verbose:
+                cv2.imwrite(f'result/rearrange_{start+ii}.png', batch[ii, ..., ::-1])
+        try:
+            db, mask = dbnet_batch_forward(batch[:count], device=device)
+        except torch.cuda.OutOfMemoryError:
+            if count == 1 or not str(device).startswith('cuda'):
+                raise
+            max_batch_size = count // 2
+            continue
+        start += count
 
         for ii, (d, m) in enumerate(zip(db, mask)):
             if pad_size > 0:
                 paddb = int(db.shape[-1] / tgt_size * pad_size)
                 padmsk = int(mask.shape[-1] / tgt_size * pad_size)
-                d = d[..., :-paddb, :-paddb]
-                m = m[..., :-padmsk, :-padmsk]
+                d = d[..., :d.shape[-2]-paddb, :d.shape[-1]-paddb]
+                m = m[..., :m.shape[-2]-padmsk, :m.shape[-1]-padmsk]
             db_lst.append(d)
             mask_lst.append(m)
             if verbose:
                 cv2.imwrite(f'result/rearrange_db_{ii}.png', (d[0] * 255).astype(np.uint8))
-                cv2.imwrite(f'result/rearrange_thr_{ii}.png', (d[1] * 255).astype(np.uint8))
+                if d.shape[0] > 1:
+                    cv2.imwrite(f'result/rearrange_thr_{ii}.png', (d[1] * 255).astype(np.uint8))
 
-    db = _unrearrange(db_lst, transpose, channel=2, pad_num=pad_num)
+    del batch
+    db = _unrearrange(db_lst, transpose, channel=db_lst[0].shape[0], pad_num=pad_num)
+    del db_lst
     mask = _unrearrange(mask_lst, transpose, channel=1, pad_num=pad_num)
     return db, mask
 
@@ -212,11 +210,11 @@ def preprocess_img(img, detect_size=(1024, 1024), device='cpu', bgr2rgb=True, ha
     img_in, ratio, (dw, dh) = letterbox(img, new_shape=detect_size, auto=False, stride=64)
     if to_tensor:
         img_in = img_in.transpose((2, 0, 1))[::-1]  # HWC to CHW, BGR to RGB
-        img_in = np.array([np.ascontiguousarray(img_in)]).astype(np.float32) / 255
-        if to_tensor:
-            img_in = torch.from_numpy(img_in).to(device)
-            if half:
-                img_in = img_in.half()
+        img_in = np.ascontiguousarray(img_in, dtype=np.float32)
+        img_in /= 255
+        img_in = torch.from_numpy(img_in).unsqueeze(0).to(device)
+        if half:
+            img_in = img_in.half()
     return img_in, ratio, int(dw), int(dh)
 
 def postprocess_mask(img: Union[torch.Tensor, np.ndarray], thresh=None):
@@ -229,11 +227,8 @@ def postprocess_mask(img: Union[torch.Tensor, np.ndarray], thresh=None):
     else:
         img = img.squeeze()
     if thresh is not None:
-        img = img > thresh
-    img = img * 255
-    # if isinstance(img, torch.Tensor):
-
-    return img.astype(np.uint8)
+        return np.multiply(img > thresh, 255, dtype=np.uint8)
+    return (img * 255).astype(np.uint8)
 
 def postprocess_yolo(det, conf_thresh, nms_thresh, resize_ratio, sort_func=None):
     det = non_max_suppression(det, conf_thresh, nms_thresh)[0]
@@ -281,7 +276,7 @@ class TextDetector:
             self.net = TextDetBaseDNN(1024, model_path)
             self.backend = 'opencv'
         else:
-            self.net = TextDetBase(model_path, device=self.device, act='leaky', half=self.half)
+            self.net = TextDetBase(model_path, device=self.device, act='leaky', half=self.half, detect_blocks=False)
             self.backend = 'torch'
 
     def set_device(self, device: str):
@@ -295,7 +290,9 @@ class TextDetector:
     def det_batch_forward_ctd(self, batch: np.ndarray, device: str) -> Tuple[np.ndarray, np.ndarray]:
         
         if isinstance(self.net, TextDetBase):
-            batch = einops.rearrange(batch.astype(np.float32) / 255., 'n h w c -> n c h w')
+            batch = batch.astype(np.float32)
+            batch /= 255.
+            batch = einops.rearrange(batch, 'n h w c -> n c h w')
             batch = torch.from_numpy(batch).to(device)
             _, mask, lines = self.net(batch)
             mask = mask.cpu().numpy()
@@ -326,24 +323,22 @@ class TextDetector:
             detect_size = max(detect_size, 1536)
 
         lines_map, mask = det_rearrange_forward(img, self.det_batch_forward_ctd, detect_size, self.det_rearrange_max_batches, self.device)
-        blks = []
-        resize_ratio = [1, 1]
         if lines_map is None:
             img_in, ratio, dw, dh = preprocess_img(img, bgr2rgb=False, detect_size=detect_size, device=self.device, half=self.half, to_tensor=self.backend=='torch')
-            blks, mask, lines_map = self.net(img_in)
+            _, mask, lines_map = self.net(img_in)
+            del img_in
             if self.backend == 'opencv':
                 if mask.shape[1] == 2:     # some version of opencv spit out reversed result
                     tmp = mask
                     mask = lines_map
                     lines_map = tmp
             mask = mask.squeeze()
-            resize_ratio = (im_w / (detect_size - dw), im_h / (detect_size - dh))
-            blks = postprocess_yolo(blks, self.conf_thresh, self.nms_thresh, resize_ratio)
             mask = mask[..., :mask.shape[0]-dh, :mask.shape[1]-dw]
             lines_map = lines_map[..., :lines_map.shape[2]-dh, :lines_map.shape[3]-dw]
 
         mask = postprocess_mask(mask, thresh=getattr(self, 'low_text', 0.15))
         lines, scores = self.seg_rep(None, lines_map, height=im_h, width=im_w)
+        del lines_map
         box_thresh = getattr(self, 'text_thresh', 0.25)
         min_area = getattr(self, 'min_area', 16)
         idx = np.where(scores[0] > box_thresh)

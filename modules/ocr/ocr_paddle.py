@@ -87,6 +87,7 @@ class PaddleOCREngine(OCRBase):
 
     GitHub: https://github.com/PaddlePaddle/PaddleOCR
     """
+    _load_model_keys = {"_rapid_instance", "_native_instance", "_llm_ocr_instance"}
     params = {
         "language": {
             "type": "selector",
@@ -124,6 +125,9 @@ class PaddleOCREngine(OCRBase):
         self.drop_score = float(self.params.get("drop_score", {}).get("value", 0.4))
         self.fallback_llm = self.params.get("fallback_llm", {}).get("value", False)
 
+    def all_model_loaded(self):
+        return self._rapid_instance is not None or self._native_instance is not None
+
     def _load_model(self):
         global HAS_RAPID_PADDLE, HAS_NATIVE_PADDLE
         if not HAS_RAPID_PADDLE and not HAS_NATIVE_PADDLE:
@@ -135,7 +139,12 @@ class PaddleOCREngine(OCRBase):
         if HAS_RAPID_PADDLE:
             try:
                 from rapidocr_onnxruntime import RapidOCR
-                self._rapid_instance = RapidOCR()
+                # Views are already enlarged. Scaling the short side to 736 can
+                # turn a single dialogue line into a multi-megapixel input.
+                self._rapid_instance = RapidOCR(
+                    det_limit_type="max", det_limit_side_len=2048, det_model_path=None,
+                    use_angle_cls=self.use_angle_cls,
+                )
                 LOGGER.info("[PaddleOCR] Initialized PaddleOCR 3.0 (RapidOCR ONNX Engine) successfully.")
                 return
             except Exception as e:
@@ -183,7 +192,7 @@ class PaddleOCREngine(OCRBase):
                     lines = []
                     for line in results[0]:
                         if len(line) >= 2:
-                            text, confidence = line[0] if isinstance(line[0], str) else line[1]
+                            text, confidence = line[:2] if isinstance(line[0], str) else line[1]
                             conf_val = float(confidence) if not isinstance(text, float) else 1.0
                             if conf_val >= self.drop_score and text and text.strip():
                                 lines.append(text.strip())
@@ -195,18 +204,17 @@ class PaddleOCREngine(OCRBase):
         return ""
 
     def _ocr_blk_list(self, img: np.ndarray, blk_list: List[TextBlock], *args, **kwargs) -> None:
-        if self._rapid_instance is None and self._native_instance is None:
-            self._load_model()
-        if self._rapid_instance is None and self._native_instance is None:
-            LOGGER.error("[PaddleOCR] Engine not available, skipping OCR.")
-            return
+        if not self.all_model_loaded():
+            raise RuntimeError("PaddleOCR engine unavailable.")
 
         from utils.ocr_validator import generate_multiview_crops, score_ocr_quality, is_high_stylization_crop
 
         fallback_blks: List[TextBlock] = []
-        fallback_reasons: dict = {}
+        stop_event = kwargs.get("stop_event")
 
         for i, blk in enumerate(blk_list):
+            if stop_event is not None and stop_event.is_set():
+                return
             x1, y1, x2, y2 = blk.xyxy
             crop = img[max(0, y1):min(img.shape[0], y2), max(0, x1):min(img.shape[1], x2)]
             if crop.size == 0:
@@ -214,18 +222,19 @@ class PaddleOCREngine(OCRBase):
                 continue
 
             # Check for heavy brush lettering / distressed SFX
-            is_stylized, reason_stylized = is_high_stylization_crop(crop)
-            if is_stylized and self.fallback_llm:
-                fallback_blks.append(blk)
-                fallback_reasons[id(blk)] = reason_stylized
-                LOGGER.info(f"[PaddleOCR] Block #{i+1}: Stylized lettering detected ({reason_stylized}) -> Queueing Gemini Vision")
-                continue
+            if self.fallback_llm:
+                is_stylized, reason_stylized = is_high_stylization_crop(crop)
+                if is_stylized:
+                    fallback_blks.append(blk)
+                    LOGGER.info(f"[PaddleOCR] Block #{i+1}: Stylized lettering detected ({reason_stylized}) -> Queueing Gemini Vision")
+                    continue
 
-            views = generate_multiview_crops(crop)
             best_text = ""
             best_score = -1.0
 
-            for vname, vcrop in views:
+            for vname, vcrop in generate_multiview_crops(crop):
+                if stop_event is not None and stop_event.is_set():
+                    return
                 t = self._recognize_single_crop(vcrop)
                 if t:
                     score, is_susp, r = score_ocr_quality(t, crop, lang=self.lang)
@@ -243,12 +252,13 @@ class PaddleOCREngine(OCRBase):
             else:
                 if self.fallback_llm:
                     fallback_blks.append(blk)
-                    fallback_reasons[id(blk)] = reason
                     LOGGER.info(f"[PaddleOCR] Block #{i+1}: Suspicious text ({reason}) -> Queueing Gemini Vision Fallback")
                 else:
                     blk.text = [best_text] if best_text else [""]
 
         # Gemini Vision Fallback execution
+        if stop_event is not None and stop_event.is_set():
+            return
         if self.fallback_llm and fallback_blks:
             LOGGER.info(f"[PaddleOCR] Triggering Gemini Vision Fallback for {len(fallback_blks)} text blocks.")
             try:
@@ -277,8 +287,7 @@ class PaddleOCREngine(OCRBase):
             return ""
 
         from utils.ocr_validator import generate_multiview_crops
-        views = generate_multiview_crops(img)
-        for _, vcrop in views:
+        for _, vcrop in generate_multiview_crops(img):
             txt = self._recognize_single_crop(vcrop)
             if txt:
                 return txt

@@ -26,6 +26,9 @@ class OCRBase(BaseModule):
 
     def run_ocr(self, img: np.ndarray, blk_list: List[TextBlock] = None, *args, **kwargs) -> Union[List[TextBlock], str]:
 
+        stop_event = kwargs.get("stop_event")
+        if stop_event is not None and stop_event.is_set():
+            return blk_list
         if not self.all_model_loaded():
             self.load_model()
 
@@ -43,6 +46,8 @@ class OCRBase(BaseModule):
                 blk.text = []
                 
         self._ocr_blk_list(img, blk_list, *args, **kwargs)
+        if stop_event is not None and stop_event.is_set():
+            return blk_list
         for callback_name, callback in self._postprocess_hooks.items():
             callback(textblocks=blk_list, img=img, ocr_module=self)
 

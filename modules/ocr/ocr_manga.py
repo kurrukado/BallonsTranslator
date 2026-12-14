@@ -121,7 +121,10 @@ class MangaOCR(OCRBase):
         validator_lang = "en" if self.get_param_value("fallback_language") == "English" else "ja"
         fallback_blks: List[TextBlock] = []
 
+        stop_event = kwargs.get("stop_event")
         for i, blk in enumerate(blk_list):
+            if stop_event is not None and stop_event.is_set():
+                return
             x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(im_w, x2), min(im_h, y2)
@@ -168,6 +171,8 @@ class MangaOCR(OCRBase):
                     why = reason if recognized_text else "empty_text"
                 LOGGER.info(f"[manga-ocr] Block #{i+1}: Fallback to Gemini Vision OCR ({why})")
 
+        if stop_event is not None and stop_event.is_set():
+            return
         if fallback_llm and fallback_blks:
             LOGGER.info(f"[manga-ocr] Gemini Vision Fallback for {len(fallback_blks)} stylized/unreadable blocks.")
             self._run_llm_fallback(img, fallback_blks)

@@ -556,16 +556,13 @@ class LamaInpainterMPE(InpainterBase):
 
     def inpaint_preprocess(self, img: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
-        img_original = np.copy(img)
-        mask_original = np.copy(mask)
-        mask_original[mask_original < 127] = 0
-        mask_original[mask_original >= 127] = 1
-        mask_original = mask_original[:, :, None]
+        img_original = img
+        mask_original = mask[:, :, None] >= 127
 
         new_shape = self.inpaint_size if max(img.shape[0: 2]) > self.inpaint_size else None
         # Apply slight Gaussian blur (ksize=(5, 5), sigma=1.0) on binary mask to ensure seamless edge feathering
-        mask_feathered = cv2.GaussianBlur(mask.astype(np.float32), (5, 5), 1.0)
-        mask = np.clip(mask_feathered, 0, 255).astype(np.uint8)
+        mask = cv2.GaussianBlur(mask.astype(np.float32), (5, 5), 1.0)
+        mask = np.clip(mask, 0, 255, out=mask).astype(np.uint8)
 
         # high resolution input could produce cloudy artifacts
         img = resize_keepasp(img, new_shape, stride=64)
@@ -576,12 +573,8 @@ class LamaInpainterMPE(InpainterBase):
         pad_bottom = longer - im_h if im_h < longer else 0
         pad_right = longer - im_w if im_w < longer else 0
         mask = cv2.copyMakeBorder(mask, 0, pad_bottom, 0, pad_right, cv2.BORDER_REFLECT)
-        img = cv2.copyMakeBorder(img, 0, pad_bottom, 0, pad_right, cv2.BORDER_REFLECT)
-
-        img_torch = torch.from_numpy(img).permute(2, 0, 1).unsqueeze_(0).float() / 255.0
-        mask_torch = torch.from_numpy(mask).unsqueeze_(0).unsqueeze_(0).float() / 255.0
-        mask_torch[mask_torch > 0.05] = 1.0
-        mask_torch[mask_torch <= 0.05] = 0.0
+        # For a uint8 mask, values above 0.05 after normalization start at 13.
+        mask_torch = torch.from_numpy(mask >= 13).unsqueeze_(0).unsqueeze_(0).float()
         if self.model is not None and getattr(self.model, 'mpe', None) is not None:
             rel_pos, _, direct = self.model.load_masked_position_encoding(mask_torch[0][0].numpy())
             rel_pos = torch.LongTensor(rel_pos).unsqueeze_(0)
@@ -594,10 +587,16 @@ class LamaInpainterMPE(InpainterBase):
             direct = None
 
         if self.device != 'cpu':
-            img_torch = img_torch.to(self.device)
             mask_torch = mask_torch.to(self.device)
-        img_torch *= (1 - mask_torch)
+        img_torch = self._prepare_image(img, pad_bottom, pad_right, mask_torch)
         return img_torch, mask_torch, rel_pos, direct, img_original, mask_original, pad_bottom, pad_right
+
+    def _prepare_image(self, img, pad_bottom, pad_right, mask_torch):
+        img = cv2.copyMakeBorder(img, 0, pad_bottom, 0, pad_right, cv2.BORDER_REFLECT)
+        img_torch = torch.from_numpy(img).permute(2, 0, 1).unsqueeze_(0).float().div_(255.0)
+        if self.device != 'cpu':
+            img_torch = img_torch.to(self.device)
+        return img_torch.masked_fill_(mask_torch.bool(), 0)
 
     @torch.no_grad()
     def _inpaint(self, img: np.ndarray, mask: np.ndarray, textblock_list: List[TextBlock] = None) -> np.ndarray:
@@ -609,11 +608,17 @@ class LamaInpainterMPE(InpainterBase):
         im_h, im_w = img.shape[:2]
         passes = max(1, getattr(self, 'inpaint_passes', 2))
         curr_img = img
+        active_pixels = int(np.count_nonzero(mask > 0))
+        new_shape = self.inpaint_size if max(im_h, im_w) > self.inpaint_size else None
+        img_torch, mask_torch, rel_pos, direct, _, mask_original, pad_bottom, pad_right = self.inpaint_preprocess(img, mask)
+        keep_original = np.logical_not(mask_original, out=mask_original)
 
         for p_idx in range(passes):
-            active_pixels = int(np.count_nonzero(mask > 0))
             LOGGER.info(f"[{self.name}] Neural Inpaint Pass {p_idx + 1}/{passes} executing on {curr_img.shape[:2]} (Active Mask Pixels: {active_pixels})...")
-            img_torch, mask_torch, rel_pos, direct, img_original, mask_original, pad_bottom, pad_right = self.inpaint_preprocess(curr_img, mask)
+            if p_idx:
+                resized = resize_keepasp(curr_img, new_shape, stride=64)
+                img_torch = self._prepare_image(resized, pad_bottom, pad_right, mask_torch)
+                del resized
             
             precision = TORCH_DTYPE_MAP[self.precision]
             if self.device in {'cuda'}:
@@ -627,16 +632,27 @@ class LamaInpainterMPE(InpainterBase):
             else:
                 img_inpainted_torch = self.model(img_torch, mask_torch, rel_pos, direct)
 
-            img_inpainted = (img_inpainted_torch.to(device='cpu', dtype=torch.float32).squeeze_(0).permute(1, 2, 0).numpy() * 255)
-            img_inpainted = (np.clip(np.round(img_inpainted), 0, 255)).astype(np.uint8)
+            del img_torch
+            img_inpainted_torch = img_inpainted_torch.squeeze(0).permute(1, 2, 0)
             if pad_bottom > 0:
-                img_inpainted = img_inpainted[:-pad_bottom]
+                img_inpainted_torch = img_inpainted_torch[:-pad_bottom]
             if pad_right > 0:
-                img_inpainted = img_inpainted[:, :-pad_right]
-            new_shape = img_inpainted.shape[:2]
-            if new_shape[0] != im_h or new_shape[1] != im_w:
+                img_inpainted_torch = img_inpainted_torch[:, :-pad_right]
+            if img_inpainted_torch.is_cuda:
+                # Transfer only the cropped uint8 result from CUDA.
+                img_inpainted = img_inpainted_torch.float().mul_(255).round_().clamp_(0, 255).byte().cpu().numpy()
+            else:
+                img_inpainted = img_inpainted_torch.to(device='cpu', dtype=torch.float32).numpy() * 255
+                np.rint(img_inpainted, out=img_inpainted)
+                img_inpainted = np.clip(img_inpainted, 0, 255, out=img_inpainted).astype(np.uint8)
+            del img_inpainted_torch
+            if img_inpainted.shape[:2] != (im_h, im_w):
                 img_inpainted = cv2.resize(img_inpainted, (im_w, im_h), interpolation=cv2.INTER_LINEAR)
-            curr_img = img_inpainted * mask_original + img_original * (1 - mask_original)
+            if img_inpainted.dtype == curr_img.dtype:
+                np.copyto(img_inpainted, curr_img, where=keep_original)
+                curr_img = img_inpainted
+            else:
+                curr_img = np.where(keep_original, curr_img, img_inpainted)
             LOGGER.info(f"[{self.name}] Pass {p_idx + 1}/{passes} completed successfully.")
 
         return curr_img

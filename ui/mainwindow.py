@@ -755,6 +755,7 @@ class MainWindow(mainwindow_cls):
                 return
             self._autosave_timer.stop()
             set_config_change_hook(None)
+            self.module_manager.close_inpaint_worker()
             self.st_manager.hovering_transwidget = None
             self.st_manager.blockSignals(True)
             self.canvas.prepareClose()

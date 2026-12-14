@@ -1,7 +1,7 @@
 import re
 import cv2
 import numpy as np
-from typing import List, Tuple, Dict, Any, Optional
+from typing import Iterator, Tuple, Optional
 
 STANDARD_PUNCTUATION = set(
     " .,!?'\"-;:()[]/…-—~_?!"
@@ -11,7 +11,7 @@ STANDARD_PUNCTUATION = set(
     "。、，．！？：；「」『』（）［］｛｝【】〈〉《》〔〕〜～・ー…‥“”‘’·　"
 )
 
-def generate_multiview_crops(crop: np.ndarray) -> List[Tuple[str, np.ndarray]]:
+def generate_multiview_crops(crop: np.ndarray) -> Iterator[Tuple[str, np.ndarray]]:
     """
     Generate multi-representation views of an image crop for robust OCR recognition:
     1. Standard upscaled & padded view.
@@ -19,7 +19,7 @@ def generate_multiview_crops(crop: np.ndarray) -> List[Tuple[str, np.ndarray]]:
     3. Inverted view (for white/light text on dark/black backgrounds).
     """
     if crop is None or crop.size == 0:
-        return []
+        return
 
     # Ensure 3-channel RGB
     if crop.ndim == 2:
@@ -27,7 +27,7 @@ def generate_multiview_crops(crop: np.ndarray) -> List[Tuple[str, np.ndarray]]:
     elif crop.shape[-1] == 4:
         crop_rgb = cv2.cvtColor(crop, cv2.COLOR_RGBA2RGB)
     else:
-        crop_rgb = crop.copy()
+        crop_rgb = crop
 
     h, w = crop_rgb.shape[:2]
     
@@ -36,29 +36,24 @@ def generate_multiview_crops(crop: np.ndarray) -> List[Tuple[str, np.ndarray]]:
     scaled = cv2.resize(crop_rgb, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_CUBIC)
     pad = 16
     standard_view = cv2.copyMakeBorder(scaled, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=[255, 255, 255])
-    
-    views = [('standard', standard_view)]
+    del scaled, crop_rgb
+    yield 'standard', standard_view
 
     # 2. CLAHE Contrast Enhanced View
     gray = cv2.cvtColor(standard_view, cv2.COLOR_RGB2GRAY)
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
     enhanced_gray = clahe.apply(gray)
-    enhanced_rgb = cv2.cvtColor(enhanced_gray, cv2.COLOR_GRAY2RGB)
-    views.append(('clahe', enhanced_rgb))
+    yield 'clahe', cv2.cvtColor(enhanced_gray, cv2.COLOR_GRAY2RGB)
 
     # 3. Inverted View (if dark background or dark art)
     mean_lum = float(np.mean(gray))
     if mean_lum < 140:
-        inverted_rgb = cv2.bitwise_not(standard_view)
-        views.append(('inverted', inverted_rgb))
+        yield 'inverted', cv2.bitwise_not(standard_view)
 
     # 4. Super-Resolution Sharpened View for Small Text & Furigana
     if h < 35 or w < 50:
         kernel = np.array([[0, -0.5, 0], [-0.5, 3.0, -0.5], [0, -0.5, 0]], dtype=np.float32)
-        sharpened = cv2.filter2D(standard_view, -1, kernel)
-        views.append(('sharpened', sharpened))
-
-    return views
+        yield 'sharpened', cv2.filter2D(standard_view, -1, kernel)
 
 def score_ocr_quality(text: str, crop: Optional[np.ndarray] = None, lang: str = 'en') -> Tuple[float, bool, str]:
     """

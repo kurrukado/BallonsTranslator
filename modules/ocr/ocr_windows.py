@@ -1,8 +1,7 @@
-import torch
 import asyncio
 import cv2
 import numpy as np
-from typing import List, Optional
+from typing import List
 
 from .base import OCRBase, register_OCR, TextBlock, LOGGER
 from utils.ocr_validator import generate_multiview_crops, score_ocr_quality, is_high_stylization_crop
@@ -25,6 +24,7 @@ class WindowsOCR(OCRBase):
     Specialized for English, European, and Latin-script manga/comic scanlations.
     Includes automatic fallback to LLM Vision OCR when needed.
     """
+    _load_model_keys = {"_engine", "_llm_ocr_instance"}
     params = {
         "language_code": {
             "type": "selector",
@@ -53,6 +53,9 @@ class WindowsOCR(OCRBase):
         self._engine = None
         self._llm_ocr_instance = None
 
+    def all_model_loaded(self):
+        return self._engine is not None
+
     def _load_model(self):
         if not HAS_WINRT:
             LOGGER.warning("[WindowsOCR] WinRT OCR library is not available.")
@@ -73,28 +76,25 @@ class WindowsOCR(OCRBase):
         if self._engine is None or crop is None or crop.size == 0:
             return ""
 
+        # Pass raw pixels to WinRT without encoding and decoding a PNG per view.
+        h, w = crop.shape[:2]
         if crop.ndim == 2:
-            crop_bgr = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+            conversion = cv2.COLOR_GRAY2BGRA
         elif crop.shape[-1] == 4:
-            crop_bgr = cv2.cvtColor(crop, cv2.COLOR_RGBA2BGR)
+            conversion = cv2.COLOR_RGBA2BGRA
         else:
-            crop_bgr = crop
-
-        success, buf = cv2.imencode(".png", crop_bgr)
-        if not success:
-            return ""
-
-        stream = winrt_streams.InMemoryRandomAccessStream()
-        writer = winrt_streams.DataWriter(stream)
-        writer.write_bytes(buf.tobytes())
-        await writer.store_async()
-        await writer.flush_async()
-        writer.detach_stream()
-        stream.seek(0)
-
-        decoder = await winrt_imaging.BitmapDecoder.create_async(stream)
-        software_bitmap = await decoder.get_software_bitmap_async()
-        result = await self._engine.recognize_async(software_bitmap)
+            conversion = cv2.COLOR_BGR2BGRA
+        if crop.dtype != np.uint8:
+            crop = cv2.convertScaleAbs(crop, alpha=1/257 if crop.dtype == np.uint16 else 1)
+        buffer = winrt_streams.Buffer(h * w * 4)
+        buffer.length = buffer.capacity
+        cv2.cvtColor(crop, conversion, dst=np.frombuffer(buffer, np.uint8).reshape(h, w, 4))
+        with winrt_imaging.SoftwareBitmap(
+            winrt_imaging.BitmapPixelFormat.BGRA8, w, h, winrt_imaging.BitmapAlphaMode.IGNORE
+        ) as bitmap:
+            bitmap.copy_from_buffer(buffer)
+            del buffer
+            result = await self._engine.recognize_async(bitmap)
 
         lines = [line.text.strip() for line in result.lines if line.text.strip()]
         return " ".join(lines)
@@ -106,9 +106,11 @@ class WindowsOCR(OCRBase):
         # Preprocessing: auto-upscale small crops & add white padding so WinRT OCR detects small text
         h, w = crop.shape[:2]
         scale = max(2.0, min(4.0, 100.0 / max(1, min(h, w)))) if (h < 80 or w < 80) else 1.5
-        scaled_crop = cv2.resize(crop, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+        scale = min(scale, (winrt_ocr.OcrEngine.max_image_dimension - 30) / max(h, w))
+        scaled_crop = cv2.resize(crop, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_CUBIC)
         padded_crop = cv2.copyMakeBorder(scaled_crop, 15, 15, 15, 15, cv2.BORDER_CONSTANT, value=[255, 255, 255])
 
+        del scaled_crop
         text = await self._recognize_single_crop(padded_crop)
         if text.strip():
             return text.strip()
@@ -125,32 +127,35 @@ class WindowsOCR(OCRBase):
         return text_pass2.strip()
 
     def _ocr_blk_list(self, img: np.ndarray, blk_list: List[TextBlock], *args, **kwargs) -> None:
-        if self._engine is None:
-            self._load_model()
+        if self._engine is None and not self.fallback_llm:
+            raise RuntimeError("Windows OCR engine unavailable.")
 
         fallback_blks: List[TextBlock] = []
-        fallback_reasons: dict = {}
+        stop_event = kwargs.get("stop_event")
 
         async def _process_all():
             for i, blk in enumerate(blk_list):
+                if stop_event is not None and stop_event.is_set():
+                    return
                 x1, y1, x2, y2 = blk.xyxy
                 crop = img[max(0, y1):min(img.shape[0], y2), max(0, x1):min(img.shape[1], x2)]
                 if crop.size == 0:
                     blk.text = [""]
                     continue
 
-                is_stylized, reason_stylized = is_high_stylization_crop(crop)
-                if is_stylized and self.fallback_llm:
-                    fallback_blks.append(blk)
-                    fallback_reasons[id(blk)] = reason_stylized
-                    LOGGER.info(f"[WindowsOCR] Block #{i+1}: Pre-routing to Gemini Vision OCR ({reason_stylized})")
-                    continue
+                if self.fallback_llm:
+                    is_stylized, reason_stylized = is_high_stylization_crop(crop)
+                    if is_stylized:
+                        fallback_blks.append(blk)
+                        LOGGER.info(f"[WindowsOCR] Block #{i+1}: Pre-routing to Gemini Vision OCR ({reason_stylized})")
+                        continue
 
-                views = generate_multiview_crops(crop)
                 best_text = ""
                 best_score = -1.0
 
-                for vname, vcrop in views:
+                for vname, vcrop in generate_multiview_crops(crop):
+                    if stop_event is not None and stop_event.is_set():
+                        return
                     try:
                         t = await self._recognize_crop_async(vcrop)
                         t = t.strip() if t else ""
@@ -175,22 +180,21 @@ class WindowsOCR(OCRBase):
                     if self.fallback_llm:
                         fallback_blks.append(blk)
                         reason = reason_suspicious or ("outside_balloon_borderline" if is_outside_balloon else "low_quality")
-                        fallback_reasons[id(blk)] = reason
                         LOGGER.info(f"[WindowsOCR] Block #{i+1}: Fallback to Gemini Vision OCR ({reason})")
                     else:
                         blk.text = [best_text] if best_text else [""]
 
         try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                import nest_asyncio
-                nest_asyncio.apply()
-                loop.run_until_complete(_process_all())
-            else:
-                asyncio.run(_process_all())
-        except Exception:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
             asyncio.run(_process_all())
+        else:
+            import nest_asyncio
+            nest_asyncio.apply(loop)
+            loop.run_until_complete(_process_all())
 
+        if stop_event is not None and stop_event.is_set():
+            return
         if self.fallback_llm and fallback_blks:
             LOGGER.info(f"[WindowsOCR] Triggering Gemini Vision Fallback for {len(fallback_blks)} unreadable/stylized text blocks.")
             try:

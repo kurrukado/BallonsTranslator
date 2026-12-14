@@ -24,6 +24,8 @@ PortableGit
 test_dir
 tmp
 logs
+/BalloonsTranslator.exe
+/launcher/target/
 ballontrans_pylibs_win
 # User configuration & secrets - NEVER push to GitHub
 /user-setting/

@@ -99,7 +99,8 @@ def migrate_user_settings():
                 print(f'[user-setting] Could not migrate {osp.basename(src)}')
 
 
-migrate_user_settings()
+if os.environ.get('BT_INPAINT_WORKER') != '1':
+    migrate_user_settings()
 
 
 CONFIG_FONTSIZE_HEADER = 18

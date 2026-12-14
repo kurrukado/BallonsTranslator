@@ -93,12 +93,7 @@ class ComicTextDetector(TextDetectorBase):
 
     def _detect(self, img: np.ndarray, proj: ProjImgTrans) -> Tuple[np.ndarray, List[TextBlock]]:
         im_h, im_w = img.shape[:2]
-        max_dim = max(im_h, im_w)
-        if max_dim >= 1440:
-            # 2K High-DPI optimization: maintain detect_size = 1536 without aspect-ratio downscaling
-            if self.model is not None and getattr(self.model, 'detect_size', 0) < 1536:
-                self.model.detect_size = 1536
-
+        self.model.det_rearrange_max_batches = max(1, int(self.get_param_value('det_rearrange_max_batches')))
         _, mask, blk_list = self.model(img)
 
         # Classify balloon vs free-floating/narration based on surrounding background
@@ -241,7 +236,7 @@ class ComicTextDetector(TextDetectorBase):
         if base_ksize > 0:
             element_global = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * base_ksize + 1, 2 * base_ksize + 1))
             dilated_global = cv2.dilate(mask, element_global, iterations=2)
-            final_mask = np.maximum(final_mask, dilated_global)
+            np.maximum(final_mask, dilated_global, out=final_mask)
 
         return final_mask, blk_list
 

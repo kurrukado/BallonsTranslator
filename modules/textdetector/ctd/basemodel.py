@@ -58,11 +58,13 @@ class UnetHead(nn.Module):
         u20 = self.upconv0(d10)  # 256@10
         u40 = self.upconv2(torch.cat([f20, u20], dim = 1)) # 256@40
 
+        del d10, u20
         if forward_mode == TEXTDET_DET:
             return f80, f40, u40
         else:
             u80 = self.upconv3(torch.cat([f40, u40], dim = 1)) # 256@80
             u160 = self.upconv4(torch.cat([f80, u80], dim = 1)) # 128@160
+            del u80
             u320 = self.upconv5(torch.cat([f160, u160], dim = 1)) # 64@320
             mask = self.upconv6(u320)
             if forward_mode == TEXTDET_MASK:
@@ -96,11 +98,13 @@ class DBHead(nn.Module):
             )
         self.thresh = self._init_thresh(in_channels)
 
-    def forward(self, f80, f40, u40, shrink_with_sigmoid=True, step_eval=False):
+    def forward(self, f80, f40, u40, shrink_with_sigmoid=True, step_eval=False, shrink_only=False):
         shrink_with_sigmoid = self.shrink_with_sigmoid
         u80 = self.upconv3(torch.cat([f40, u40], dim = 1)) # 256@80
         x = self.upconv4(torch.cat([f80, u80], dim = 1)) # 128@160
         x = self.conv(x)
+        if shrink_only:
+            return torch.sigmoid(self.binarize(x))
         threshold_maps = self.thresh(x)
         x = self.binarize(x)
         shrink_maps = torch.sigmoid(x)
@@ -201,9 +205,12 @@ class TextDetector(nn.Module):
                 outs = self.seg_net(*outs, forward_mode=forward_mode)
             return self.dbnet(*outs)
 
-def get_base_det_models(model_path, device='cpu', half=False, act='leaky'):
+def get_base_det_models(model_path, device='cpu', half=False, act='leaky', detect_blocks=True):
     textdetector_dict = torch.load(model_path, map_location='cpu')
     blk_det = load_yolov5_ckpt(textdetector_dict['blk_det'])
+    if not detect_blocks:
+        # The segmentation heads only consume the backbone feature maps.
+        blk_det.model = blk_det.model[:max(blk_det.out_indices) + 1]
     text_seg = UnetHead(act=act)
     text_seg.load_state_dict(textdetector_dict['text_seg'])
     text_det = DBHead(64, act=act)
@@ -213,9 +220,11 @@ def get_base_det_models(model_path, device='cpu', half=False, act='leaky'):
     return blk_det.eval().to(device), text_seg.eval().to(device), text_det.eval().to(device)
 
 class TextDetBase(nn.Module):
-    def __init__(self, model_path, device='cpu', half=False, fuse=False, act='leaky'):
+    def __init__(self, model_path, device='cpu', half=False, fuse=False, act='leaky', detect_blocks=True):
         super(TextDetBase, self).__init__()
-        self.blk_det, self.text_seg, self.text_det = get_base_det_models(model_path, device, half, act=act)
+        self.detect_blocks = detect_blocks
+        self.blk_det, self.text_seg, self.text_det = get_base_det_models(
+            model_path, device, half, act=act, detect_blocks=detect_blocks)
         if fuse:
             self.fuse()
 
@@ -231,10 +240,14 @@ class TextDetBase(nn.Module):
         self.text_det = _fuse(self.text_det)
 
     def forward(self, features):
-        blks, features = self.blk_det(features, detect=True)
+        if self.detect_blocks:
+            blks, features = self.blk_det(features, detect=True)
+            blks = blks[0]
+        else:
+            blks, features = None, self.blk_det(features)
         mask, features = self.text_seg(*features, forward_mode=TEXTDET_INFERENCE)
-        lines = self.text_det(*features, step_eval=False)
-        return blks[0], mask, lines
+        lines = self.text_det(*features, shrink_only=not self.detect_blocks)
+        return blks, mask, lines
 
 class TextDetBaseDNN:
     def __init__(self, input_size, model_path):

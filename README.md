@@ -44,11 +44,16 @@ Mọi đóng góp cốt lõi về kiến trúc giao diện GUI, canvas rendering
    ```
 
 3. **Khởi chạy chương trình**:
-   - **Cách 1 (Khuyên dùng)**: Nhấp đúp `start.bat`. Lần đầu chương trình cài thư viện và tải model cần thiết.
-   - **Cách 2 (Dòng lệnh)**:
+   - **Launcher Windows**: Nhấp đúp `BalloonsTranslator.exe` nếu đã build tệp này. Launcher tự mở `start.bat` khi cần thiết lập lần đầu.
+   - **Từ mã nguồn**: Nhấp đúp `start.bat` để cài thư viện, tải model và mở ứng dụng.
+   - **Dòng lệnh**:
      ```bash
      python launch.py
      ```
+
+Để build launcher, chạy `cargo build --release --manifest-path launcher/Cargo.toml` trong x64 Native Tools Command Prompt của Visual Studio có Windows SDK. Chép `launcher/target/release/BalloonsTranslator.exe` vào thư mục chứa `launch.py`.
+
+Để thử chế độ cách ly inpaint trên Windows, chạy `.\BalloonsTranslator.exe --isolated-inpaint` trong PowerShell sau khi hoàn tất thiết lập. Chế độ này tách bộ inpaint khỏi giao diện và có thể dùng thêm RAM. Khi chọn giải phóng model, ứng dụng cũng đóng tiến trình inpaint để giải phóng tài nguyên của nó.
 
 ---
 

@@ -1,3 +1,4 @@
+import os
 import time
 from queue import Queue
 from threading import Event
@@ -45,7 +46,7 @@ class ModuleThread(QThread):
         self.imgtrans_proj: ProjImgTrans = None
         self.stop_event = Event()
 
-    def _set_module(self, module_name: str):
+    def _set_module(self, module_name: str, *, preload=True):
         old_module = self.module
         try:
             module: Union[TextDetectorBase, BaseTranslator, InpainterBase, OCRBase] \
@@ -55,7 +56,7 @@ class ModuleThread(QThread):
                 self.module = module(**params)
             else:
                 self.module = module()
-            if not pcfg.module.load_model_on_demand:
+            if preload and not pcfg.module.load_model_on_demand:
                 self.module.load_model()
             if old_module is not None:
                 del old_module
@@ -86,24 +87,57 @@ class InpaintThread(ModuleThread):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__('inpainter', INPAINTERS, *args, **kwargs)
+        self._isolated_worker = None
+        self._isolated_model_name = None
+        if executable := os.environ.get('BT_RUST_INPAINT_EXE'):
+            from utils.inpaint_worker import InpaintWorker
+            self._isolated_worker = InpaintWorker(executable)
 
     @property
     def inpainter(self) -> InpainterBase:
         return self.module
 
+    def _set_module(self, module_name: str):
+        self.close_worker()
+        previous = self.module
+        super()._set_module(module_name, preload=self._isolated_worker is None)
+        if self.module is not previous:
+            self._isolated_model_name = module_name
+
     def setInpainter(self, inpainter: str):
         self.job = lambda : self._set_module(inpainter)
         self.start()
 
+    def close_worker(self):
+        if self._isolated_worker is not None:
+            self._isolated_worker.close()
+
+    def requestStop(self):
+        if self._isolated_worker is not None:
+            super().requestStop()
+
+    def run_inpaint(self, img, mask, blocks=None, *, stop_event=None):
+        if mask is None or not np.any(mask):
+            return img
+        inpainter = self.inpainter
+        if self._isolated_worker is None:
+            return inpainter.inpaint(img, mask, blocks)
+        name = self._isolated_model_name or inpainter.name
+        return self._isolated_worker.inpaint(name, inpainter.params or {}, img, mask, blocks,
+                                             stop_event=stop_event, check_need_inpaint=False)
+
     def inpaint(self, img: np.ndarray, mask: np.ndarray, img_key: str = None, inpaint_rect=None):
+        self.stop_event.clear()
         self.job = lambda : self._inpaint(img, mask, img_key, inpaint_rect)
         self.start()
     
     def _inpaint(self, img: np.ndarray, mask: np.ndarray, img_key: str = None, inpaint_rect=None):
-        inpaint_dict = {}
         self.inpainting = True
         try:
-            inpainted = self.inpainter.inpaint(img, mask)
+            inpainted = self.run_inpaint(img, mask, stop_event=self.stop_event)
+            if self.stop_event.is_set():
+                self.inpaint_failed.emit()
+                return
             inpaint_dict = {
                 'inpainted': inpainted,
                 'img': img,
@@ -113,10 +147,11 @@ class InpaintThread(ModuleThread):
             }
             self.finish_inpaint.emit(inpaint_dict)
         except Exception as e:
-            create_error_dialog(e, self.tr('Inpainting Failed.'), 'InpaintFailed')
-            self.inpainting = False
+            if not self.stop_event.is_set():
+                create_error_dialog(e, self.tr('Inpainting Failed.'), 'InpaintFailed')
             self.inpaint_failed.emit()
-        self.inpainting = False
+        finally:
+            self.inpainting = False
 
 
 class TextDetectThread(ModuleThread):
@@ -367,7 +402,7 @@ class ImgtransThread(QThread):
     def _blktrans_pipeline(self, blk_list: List[TextBlock], tgt_img: np.ndarray, mode: int, blk_ids: List[int], tgt_mask):
         if mode >= 0 and mode < 3:
             try:
-                self.ocr_thread.module.run_ocr(tgt_img, blk_list, split_textblk=True)
+                self._ocr_page(tgt_img, blk_list, "selection", split_textblk=True)
             except Exception as e:
                 if not self.stop_event.is_set():
                     create_error_dialog(e, self.tr('OCR Failed.'), 'OCRFailed')
@@ -422,8 +457,8 @@ class ImgtransThread(QThread):
                     maskseg_method = get_maskseg_method()
                     inpaint_mask_array, ballon_mask, bub_dict = maskseg_method(im, mask=tgt_mask[y1: y2, x1: x2])
                     mask = self.post_process_mask(inpaint_mask_array)
-                    if mask.sum() > 0:
-                        inpainted = self.inpaint_thread.inpainter.inpaint(im, mask)
+                    if np.any(mask):
+                        inpainted = self.inpaint_thread.run_inpaint(im, mask, stop_event=self.stop_event)
                         if self.stop_event.is_set():
                             return
                         blk.region_inpaint_dict = {'img': im, 'mask': mask, 'inpaint_rect': [x1, y1, x2, y2], 'inpainted': inpainted}
@@ -493,6 +528,7 @@ class ImgtransThread(QThread):
                             previous_mask = proj.load_mask_by_imgname(name)
                             if previous_mask is not None:
                                 mask = previous_mask if mask is None else np.bitwise_or(mask, previous_mask)
+                            previous_mask = None
                         if mask is None:
                             if detected:
                                 raise ValueError(f"No detection mask for '{name}'.")
@@ -526,7 +562,7 @@ class ImgtransThread(QThread):
                             mask = proj.load_mask_by_imgname(name)
                         if mask is None and blocks:
                             raise ValueError(f"No inpainting mask for '{name}'.")
-                        inpainted = self.inpainter.inpaint(img, mask, blocks) if mask is not None and np.any(mask) else img
+                        inpainted = self.inpaint_thread.run_inpaint(img, mask, blocks, stop_event=self.stop_event)
                         if self.stop_event.is_set():
                             break
                         if inpainted is None or inpainted.shape != img.shape:
@@ -542,6 +578,9 @@ class ImgtransThread(QThread):
                         proxy.mark_page_failed(idx, str(e))
                     create_error_dialog(e, stage_error, stage_type)
                     continue
+                finally:
+                    # Release page buffers before the next read or chapter translation.
+                    img = mask = previous_mask = inpainted = None
 
                 if self.stop_event.is_set():
                     break
@@ -612,12 +651,12 @@ class ImgtransThread(QThread):
             self.completed_page_indices = [idx for name, idx in page_indices.items()
                                            if name in ready_pages and (not enable_translate or name in translated)]
 
-    def _ocr_page(self, img, blocks, name):
+    def _ocr_page(self, img, blocks, name, **kwargs):
         ocr_blocks = list(blocks)
         previous_text = [blk.text for blk in blocks]
         success = False
         try:
-            self.ocr.run_ocr(img, ocr_blocks)
+            self.ocr.run_ocr(img, ocr_blocks, stop_event=self.stop_event, **kwargs)
             if len(ocr_blocks) != len(blocks):
                 raise RuntimeError(f"OCR changed the number of text blocks on '{name}'.")
             success = not self.stop_event.is_set()
@@ -767,6 +806,7 @@ class ModuleManager(QObject):
 
     def unload_all_models(self):
         if not self.workers_busy:
+            self.inpaint_thread.close_worker()
             unload_modules(self, {'textdetector', 'inpainter', 'ocr', 'translator'})
 
     @property
@@ -811,6 +851,10 @@ class ModuleManager(QObject):
     def terminateRunningThread(self):
         self._pending_module_changes.clear()
         self.translate_thread.requestStop()
+        self.inpaint_thread.requestStop()
+
+    def close_inpaint_worker(self):
+        self.inpaint_thread.close_worker()
 
     def runImgtransPipeline(self, pages_to_process=None):
         if self.pipeline_busy or self.imgtrans_thread.isRunning():
